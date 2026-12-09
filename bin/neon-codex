@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# neon-codex: Invoke Codex CLI inside the isolated portable CODEX_HOME without shadowing system codex.
+_SELF="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
+PORTABLE_ROOT="$(cd "$(dirname "$_SELF")/.." && pwd)"
+# shellcheck source=../env.sh
+source "$PORTABLE_ROOT/env.sh"
+
+if [ ! -x "$CODEX_BIN" ]; then
+  echo "Erreur: binaire Codex introuvable ($CODEX_BIN). Exécuter $PORTABLE_ROOT/install.sh" >&2
+  exit 1
+fi
+
+exec "$CODEX_BIN" "$@"

@@ -1,0 +1,115 @@
+#!/usr/bin/env node
+/**
+ * neon-handoff: Prépare une passation vers une nouvelle conversation ChatGPT Luna.
+ * Prépare une passation portable entre conversations sans lancer de nouveau processus :
+ * synthétise l’état utile sur disque et fournit un prompt à reprendre dans une
+ * nouvelle conversation ChatGPT.
+ */
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const PORTABLE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const LOOPS_DIR = path.join(PORTABLE_ROOT, 'plugins', 'codex-executor', 'data', 'loops');
+
+function parseArgs(argv) {
+  const opts = {
+    dir: process.cwd(), dirSet: false, summary: '', contracts: '', next: '',
+    urls: '', reason: 'context_saturated', fromConv: '', out: 'HANDOFF.md',
+    json: false,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '-h' || a === '--help') {
+      console.log('Usage: neon-handoff [project_dir] [--summary TXT] [--contracts TXT] [--next TXT] [--urls TXT] [--reason TXT] [--from-conv ID] [--out FILE] [--json]');
+      process.exit(0);
+    } else if (a === '--summary' && argv[i + 1]) opts.summary = argv[++i];
+    else if (a === '--contracts' && argv[i + 1]) opts.contracts = argv[++i];
+    else if (a === '--next' && argv[i + 1]) opts.next = argv[++i];
+    else if (a === '--urls' && argv[i + 1]) opts.urls = argv[++i];
+    else if (a === '--reason' && argv[i + 1]) opts.reason = argv[++i];
+    else if (a === '--from-conv' && argv[i + 1]) opts.fromConv = argv[++i];
+    else if (a === '--out' && argv[i + 1]) opts.out = argv[++i];
+    else if (a === '--json') opts.json = true;
+    else if (!a.startsWith('-') && !opts.dirSet) { opts.dir = path.resolve(a); opts.dirSet = true; }
+  }
+  return opts;
+}
+
+function runText(cmd, args, cwd) {
+  try { return execFileSync(cmd, args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim(); }
+  catch { return ''; }
+}
+
+function loadState(stateFile) {
+  try { return JSON.parse(fs.readFileSync(stateFile, 'utf8')); }
+  catch { return { current_generation: 1, history: [] }; }
+}
+
+function main() {
+  const o = parseArgs(process.argv.slice(2));
+  const slug = path.basename(o.dir).replace(/[^a-zA-Z0-9._-]+/g, '_') || 'workspace';
+  fs.mkdirSync(LOOPS_DIR, { recursive: true });
+  const stateFile = path.join(LOOPS_DIR, `${slug}-handoff.json`);
+  const prevState = loadState(stateFile);
+  const fromGen = Number(prevState.current_generation || 1);
+  const toGen = fromGen + 1;
+
+  const ckRaw = runText(path.join(PORTABLE_ROOT, 'bin', 'neon-loop-checkpoint'), [o.dir, '--json'], PORTABLE_ROOT);
+  const ck = ckRaw ? JSON.parse(ckRaw) : { loop: {}, git: {}, plan: {}, lanes: [] };
+  const head = runText('git', ['log', '-1', '--format=%h %s'], o.dir) || 'n/a';
+  const nextList = o.next ? [o.next] : (ck.plan?.next_unchecked || []).slice(0, 4);
+  const lanes = Array.isArray(ck.lanes) ? ck.lanes : [];
+  const remaining = ck.loop?.remaining_hours ?? ck.supervision?.dev_hours ?? '?';
+  const budget = ck.loop?.dev_budget_hours ?? ck.supervision?.dev_hours ?? '?';
+  const handoffPath = path.isAbsolute(o.out) ? o.out : path.join(o.dir, o.out);
+  const bootstrapPrompt = `Lis @${path.basename(handoffPath)} et exécute neon-loop-checkpoint ${o.dir} --json. Reprends comme orchestrateur-concepteur ChatGPT gpt-6-luna medium. Respecte prompt_orchestrator.md et les consignes du projet, vérifie l’état Git et poursuis les objectifs non terminés. N’active pas de mode multi-agent sans demande explicite.`;
+
+  const lines = [
+    `# HANDOFF — Concepteur #${fromGen} -> Concepteur #${toGen} (${slug})`,
+    '',
+    `- **Date :** ${new Date().toISOString()} · **Raison :** \`${o.reason}\`${o.fromConv ? ` · **Session précédente :** \`${o.fromConv}\`` : ''}`,
+    `- **Budget \`.env\` :** ${remaining}h restantes / ${budget}h total (\`waves_completed: ${ck.loop?.waves_completed ?? 0}\`)`,
+    `- **Git :** branche \`${ck.git?.branch ?? 'main'}\` · HEAD \`${head}\` · fichiers modifiés non commités : ${(ck.git?.status || []).length}`,
+    ...(o.urls ? [`- **Services / Accès live :** ${o.urls}`] : []),
+    '',
+    '## 1. État Vérifié & Verrouillé (NE PAS ré-auditer)',
+    o.summary || '- Voir dernier commit Git et sections cochées `[x]` de `MASTER_PLAN.md`.',
+    '',
+    '## 2. Contrats Figés Inter-Couches (Respect Impératif)',
+    o.contracts || '- Conserver les contrats API/DB/Types/UI déjà validés dans le dernier jalon vert.',
+    '',
+    '## 3. Lanes Codex Cache Chaudes (Réutiliser via `codex_resume` / `codex_batch_exec`)',
+    ...(lanes.length
+      ? ['| Lane | `thread_id` | Cache Hit | Contexte | Statut |', '| :--- | :--- | ---: | ---: | :--- |',
+          ...lanes.map((l) => `| \`${l.lane}\` | \`${l.thread_id || '-'}\` | ${l.cache_hit_pct ?? 0}% | ${l.context_tokens ?? 0} tok | ${l.last_status || '-'} |`)]
+      : ['- Aucune lane enregistrée pour l’instant.']),
+    '',
+    '## 4. Prochain Objectif du Concepteur #' + toGen,
+    ...(nextList.length ? nextList.map((n) => `- ${n}`) : ['- Enrichir organiquement `MASTER_PLAN.md` tant que `remaining_hours > 0`, puis `neon-prod-verify`.']),
+    '',
+    '## 5. Prompt d’Amorçage Concepteur #' + toGen,
+    '```text', bootstrapPrompt, '```', '',
+  ];
+  fs.writeFileSync(handoffPath, lines.join('\n'), 'utf8');
+
+  const record = {
+    from_generation: fromGen, to_generation: toGen, at: new Date().toISOString(),
+    reason: o.reason, from_conv: o.fromConv || null, git_head: head,
+    remaining_hours: remaining, handoff_file: handoffPath, spawned: false,
+  };
+
+  prevState.current_generation = toGen;
+  prevState.history = [...(prevState.history || []), record].slice(-25);
+  fs.writeFileSync(stateFile, JSON.stringify(prevState, null, 2) + '\n', 'utf8');
+
+  const out = { ...record, state_file: stateFile, bootstrap_prompt: bootstrapPrompt };
+  if (o.json) console.log(JSON.stringify(out, null, 2));
+  else {
+    console.log(`[handoff] Concepteur #${fromGen} -> #${toGen} prêt : ${handoffPath}`);
+    console.log(`[handoff] Prompt à reprendre dans une nouvelle conversation ChatGPT :\n${bootstrapPrompt}`);
+  }
+}
+
+main();

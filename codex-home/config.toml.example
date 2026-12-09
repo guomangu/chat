@@ -1,0 +1,6 @@
+# Valeurs par défaut. install.sh génère config.toml local et y ajoute les chemins MCP.
+model = "gpt-6-luna"
+model_reasoning_effort = "medium"
+approval_policy = "never"
+sandbox_mode = "workspace-write"
+suppress_unstable_features_warning = true

@@ -1,0 +1,152 @@
+#!/usr/bin/env node
+/**
+ * neon-prod-verify: Zero-to-production autonomous verification gate.
+ * Checks Git cleanliness, secret isolation (frontend/.env), file size limits,
+ * test/typecheck/lint/build gates, container compose config, and live HTTP smoke endpoints.
+ */
+import { execFileSync, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+
+function parseArgs(argv) {
+  let targetDir = process.cwd();
+  let apiUrl = '';
+  let webUrl = '';
+  let siteSlug = '';
+  let maxLines = 0;
+  let skipTests = false;
+  let dirSet = false;
+
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '-h' || a === '--help') {
+      console.log('Usage: neon-prod-verify [project_dir] [--api-url URL] [--web-url URL] [--site-slug SLUG] [--max-lines N] [--skip-tests]');
+      process.exit(0);
+    } else if (a === '--api-url' && argv[i + 1]) apiUrl = argv[++i];
+    else if (a === '--web-url' && argv[i + 1]) webUrl = argv[++i];
+    else if (a === '--site-slug' && argv[i + 1]) siteSlug = argv[++i];
+    else if (a === '--max-lines' && argv[i + 1]) maxLines = Number(argv[++i]) || 0;
+    else if (a === '--skip-tests') skipTests = true;
+    else if (!a.startsWith('-') && !dirSet) {
+      targetDir = a;
+      dirSet = true;
+    }
+  }
+  return { targetDir: path.resolve(targetDir), apiUrl, webUrl, siteSlug, maxLines, skipTests };
+}
+
+function runStep(name, cmd, args, cwd) {
+  const res = spawnSync(cmd, args, { cwd, encoding: 'utf8', stdio: 'pipe', timeout: 300_000 });
+  return {
+    name,
+    passed: res.status === 0,
+    exitCode: res.status,
+    tail: `${res.stdout ?? ''}\n${res.stderr ?? ''}`.trim().split('\n').slice(-12).join('\n'),
+  };
+}
+
+function checkFrontendEnvLeak(dir) {
+  const envPath = path.join(dir, 'frontend', '.env');
+  if (!fs.existsSync(envPath)) return { name: 'secret_isolation', passed: true, note: 'no frontend/.env' };
+  const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/).filter((l) => l.trim() && !l.trim().startsWith('#'));
+  const bad = lines.filter((l) => !/^(EXPO_PUBLIC_[A-Z0-9_]+|PORT)=/.test(l) || /(SECRET|PASSWORD|TOKEN|DATABASE_URL|PRIVATE)/i.test(l.split('=')[0]));
+  return { name: 'secret_isolation', passed: bad.length === 0, leaks: bad.map((l) => l.split('=')[0]) };
+}
+
+function checkMaxLines(dir, maxLines) {
+  if (!maxLines) return null;
+  const exts = new Set(['.ts', '.tsx', '.js', '.mjs', '.jsx']);
+  const offenders = [];
+  function walk(cur, depth) {
+    if (depth > 8) return;
+    for (const e of fs.readdirSync(cur, { withFileTypes: true })) {
+      if (e.name === 'node_modules' || e.name === '.git' || e.name === 'dist' || e.name === 'data') continue;
+      const full = path.join(cur, e.name);
+      if (e.isDirectory()) walk(full, depth + 1);
+      else if (exts.has(path.extname(e.name))) {
+        const lines = fs.readFileSync(full, 'utf8').split('\n').length - 1;
+        if (lines > maxLines) offenders.push({ file: path.relative(dir, full), lines });
+      }
+    }
+  }
+  for (const sub of ['backend/src', 'frontend/src', 'harvester/src', 'packages']) {
+    const p = path.join(dir, sub);
+    if (fs.existsSync(p)) walk(p, 0);
+  }
+  return { name: `max_lines_${maxLines}`, passed: offenders.length === 0, offenders: offenders.slice(0, 20) };
+}
+
+async function probeUrl(name, url, expectText) {
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
+    const text = await res.text();
+    const ok = res.ok && (!expectText || text.includes(expectText));
+    return { name, url, status: res.status, passed: ok, bytes: text.length };
+  } catch (err) {
+    return { name, url, status: 0, passed: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+async function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  const checks = [];
+  try {
+    const top = execFileSync('git', ['-C', opts.targetDir, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim();
+    checks.push({ name: 'git_isolated', passed: path.resolve(top) === fs.realpathSync(opts.targetDir), top });
+  } catch {
+    checks.push({ name: 'git_isolated', passed: false });
+  }
+  checks.push(checkFrontendEnvLeak(opts.targetDir));
+  const maxCheck = checkMaxLines(opts.targetDir, opts.maxLines);
+  if (maxCheck) checks.push(maxCheck);
+
+  if (!opts.skipTests) {
+    const pkgPath = path.join(opts.targetDir, 'package.json');
+    if (fs.existsSync(pkgPath)) {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+      if (pkg.scripts?.['ci:local']) checks.push(runStep('ci:local', 'npm', ['run', 'ci:local'], opts.targetDir));
+      else if (pkg.scripts?.test) checks.push(runStep('npm_test', 'npm', ['test'], opts.targetDir));
+      if (pkg.workspaces?.includes('frontend') || fs.existsSync(path.join(opts.targetDir, 'frontend', 'package.json'))) {
+        checks.push(runStep('frontend_build', 'npm', ['run', 'build', '-w', 'frontend'], opts.targetDir));
+      }
+    }
+  }
+
+  for (const file of ['compose.yaml', 'compose.prod.yaml']) {
+    if (fs.existsSync(path.join(opts.targetDir, file))) {
+      const tool = spawnSync('which', ['podman-compose']).status === 0 ? 'podman-compose' : 'docker';
+      const files = file === 'compose.prod.yaml' && fs.existsSync(path.join(opts.targetDir, 'compose.yaml'))
+        ? ['compose.yaml', 'compose.prod.yaml']
+        : [file];
+      const fileArgs = files.flatMap((f) => ['-f', f]);
+      const args = tool === 'docker' ? ['compose', ...fileArgs, 'config'] : [...fileArgs, 'config'];
+      checks.push(runStep(`compose_${file}`, tool, args, opts.targetDir));
+    }
+  }
+
+  if (opts.apiUrl) {
+    const base = opts.apiUrl.replace(/\/$/, '');
+    checks.push(await probeUrl('api_health', `${base}/health`));
+    checks.push(await probeUrl('api_auth_status', `${base}/api/v1/auth/status`));
+    checks.push(await probeUrl('api_openapi', `${base}/api/v1/openapi.json`));
+    if (opts.siteSlug) {
+      checks.push(await probeUrl('api_sitemap', `${base}/api/v1/render/${encodeURIComponent(opts.siteSlug)}/sitemap.xml`));
+    }
+  }
+  if (opts.webUrl) {
+    const base = opts.webUrl.replace(/\/$/, '');
+    checks.push(await probeUrl('web_home', `${base}/`, '<div id="root">'));
+    checks.push(await probeUrl('web_login', `${base}/login`, '<div id="root">'));
+    checks.push(await probeUrl('web_studio', `${base}/studio`, '<div id="root">'));
+    if (opts.siteSlug) {
+      checks.push(await probeUrl('web_site_entities', `${base}/studio/${encodeURIComponent(opts.siteSlug)}/entities`, '<div id="root">'));
+    }
+  }
+
+  const failed = checks.filter((c) => !c.passed);
+  const report = { ready_for_production: failed.length === 0, passed: checks.length - failed.length, failed: failed.length, checks };
+  console.log(JSON.stringify(report, null, 2));
+  process.exit(failed.length === 0 ? 0 : 1);
+}
+
+main();

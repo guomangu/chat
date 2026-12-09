@@ -1,0 +1,272 @@
+#!/usr/bin/env node
+/**
+ * neon-github-harvester: Zero-dependency GitHub competitive benchmarking tool
+ * for the "Copier et Faire Mieux" 6-axis extraction workflow.
+ */
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const PORTABLE_ROOT = path.resolve(path.dirname(fs.realpathSync(__filename)), '..');
+const CACHE_DIR = path.join(PORTABLE_ROOT, 'cache', 'github');
+const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+
+function parseArgs(argv) {
+  const repos = [];
+  let searchQuery = null;
+  let searchLimit = 5;
+  let outFile = null;
+  let jsonOut = false;
+  let refresh = false;
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--search' && argv[i + 1]) {
+      searchQuery = argv[++i];
+    } else if (arg === '--limit' && argv[i + 1]) {
+      searchLimit = Math.min(10, Math.max(1, Number(argv[++i]) || 5));
+    } else if (arg === '--out' && argv[i + 1]) {
+      outFile = argv[++i];
+    } else if (arg === '--json') {
+      jsonOut = true;
+    } else if (arg === '--refresh') {
+      refresh = true;
+    } else if (arg === '-h' || arg === '--help') {
+      printUsage();
+      process.exit(0);
+    } else if (!arg.startsWith('-')) {
+      repos.push(arg);
+    }
+  }
+  return { repos, searchQuery, searchLimit, outFile, jsonOut, refresh };
+}
+
+function printUsage() {
+  console.log(`Usage:
+  neon-github-harvester <owner/repo | github-url>... [--out FILE] [--json] [--refresh]
+  neon-github-harvester --search "<query>" [--limit 5] [--out FILE] [--json]
+
+Examples:
+  neon-github-harvester https://github.com/vercel/next.js honojs/hono --out COMPETITOR_HARVEST.md
+  neon-github-harvester --search "headless cms typescript" --limit 6`);
+}
+
+function normalizeRepoSlug(input) {
+  const s = String(input || '').trim().replace(/\.git$/, '').replace(/\/+$/, '');
+  const m = s.match(/github\.com\/([^/]+\/[^/]+)/i);
+  if (m) return m[1];
+  if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(s)) return s;
+  return null;
+}
+
+async function fetchJsonCached(url, { refresh = false } = {}) {
+  fs.mkdirSync(CACHE_DIR, { recursive: true });
+  const key = crypto.createHash('sha256').update(url).digest('hex').slice(0, 16);
+  const cachePath = path.join(CACHE_DIR, `${key}.json`);
+
+  if (!refresh && fs.existsSync(cachePath)) {
+    try {
+      const cached = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+      if (Date.now() - (cached.fetchedAt || 0) < CACHE_TTL_MS) {
+        return cached.data;
+      }
+    } catch {}
+  }
+
+  const headers = {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'neon-github-harvester/1.0',
+    'X-GitHub-Api-Version': '2022-11-28',
+  };
+  if (process.env.GITHUB_TOKEN) {
+    headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+  }
+
+  const res = await fetch(url, { headers, signal: AbortSignal.timeout(15_000) });
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    throw new Error(`GitHub API ${res.status} for ${url}: ${body.slice(0, 200)}`);
+  }
+  const data = await res.json();
+  try {
+    fs.writeFileSync(cachePath, JSON.stringify({ fetchedAt: Date.now(), url, data }), 'utf8');
+  } catch {}
+  return data;
+}
+
+async function fetchTextSafe(url) {
+  try {
+    const headers = { 'User-Agent': 'neon-github-harvester/1.0' };
+    if (process.env.GITHUB_TOKEN) {
+      headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+    }
+    const res = await fetch(url, { headers, signal: AbortSignal.timeout(12_000) });
+    if (!res.ok) return null;
+    return await res.text();
+  } catch {
+    return null;
+  }
+}
+
+function classifyLicense(spdx) {
+  const id = String(spdx || 'UNKNOWN').toUpperCase();
+  if (/GPL|AGPL/.test(id) && !/LGPL/.test(id)) {
+    return { spdx: id, status: 'RESTRICTED_COPYLEFT (concepts only; rewrite from scratch)' };
+  }
+  if (/MIT|APACHE|BSD|ISC|UNLICENSE|CC0/.test(id)) {
+    return { spdx: id, status: 'PERMISSIVE_OK' };
+  }
+  return { spdx: id, status: 'REVIEW_REQUIRED' };
+}
+
+async function inspectRepo(slug, refresh) {
+  const repo = await fetchJsonCached(`https://api.github.com/repos/${slug}`, { refresh });
+  const branch = repo.default_branch || 'main';
+  const contents = await fetchJsonCached(
+    `https://api.github.com/repos/${slug}/contents`,
+    { refresh }
+  ).catch(() => []);
+
+  const topFiles = Array.isArray(contents)
+    ? contents.map((item) => (item.type === 'dir' ? `${item.name}/` : item.name)).slice(0, 35)
+    : [];
+
+  let pkgSummary = null;
+  if (topFiles.includes('package.json')) {
+    const rawPkg = await fetchTextSafe(
+      `https://raw.githubusercontent.com/${slug}/${branch}/package.json`
+    );
+    if (rawPkg) {
+      try {
+        const parsed = JSON.parse(rawPkg);
+        pkgSummary = {
+          scripts: Object.keys(parsed.scripts || {}).slice(0, 15),
+          dependencies: Object.keys(parsed.dependencies || {}).slice(0, 20),
+          devDependencies: Object.keys(parsed.devDependencies || {}).slice(0, 15),
+        };
+      } catch {}
+    }
+  }
+
+  let readmeExcerpt = null;
+  const readmeItem = Array.isArray(contents)
+    ? contents.find((c) => /^readme(\.md)?$/i.test(c.name))
+    : null;
+  if (readmeItem?.download_url) {
+    const txt = await fetchTextSafe(readmeItem.download_url);
+    if (txt) {
+      readmeExcerpt = txt.split(/\r?\n/).slice(0, 45).join('\n');
+    }
+  }
+
+  const lic = classifyLicense(repo.license?.spdx_id);
+  return {
+    slug: repo.full_name,
+    url: repo.html_url,
+    description: repo.description || '',
+    stars: repo.stargazers_count,
+    forks: repo.forks_count,
+    open_issues: repo.open_issues_count,
+    language: repo.language || 'n/a',
+    topics: repo.topics || [],
+    pushed_at: repo.pushed_at,
+    default_branch: branch,
+    license: lic,
+    top_structure: topFiles,
+    package_json: pkgSummary,
+    readme_excerpt: readmeExcerpt,
+  };
+}
+
+function renderMarkdown(items) {
+  const lines = [
+    '# GitHub Competitive Harvesting Dossier',
+    '',
+    `> Generated: ${new Date().toISOString()} | Repos inspected: ${items.length}`,
+    '',
+    '| Repo | Stars | Lang | License | Last Push |',
+    '| :--- | :---: | :--- | :--- | :--- |',
+  ];
+  for (const r of items) {
+    lines.push(
+      `| [${r.slug}](${r.url}) | ${r.stars} | ${r.language} | \`${r.license.spdx}\` (${r.license.status}) | ${(r.pushed_at || '').slice(0, 10)} |`
+    );
+  }
+  for (const r of items) {
+    lines.push('', `## ${r.slug}`, `- **URL:** ${r.url}`);
+    lines.push(`- **Description:** ${r.description}`);
+    lines.push(`- **License:** \`${r.license.spdx}\` — ${r.license.status}`);
+    if (r.topics.length) lines.push(`- **Topics:** ${r.topics.join(', ')}`);
+    lines.push(`- **Top Files:** \`${r.top_structure.join('`, `')}\``);
+    if (r.package_json) {
+      lines.push(`- **Scripts:** \`${r.package_json.scripts.join(', ')}\``);
+      lines.push(`- **Dependencies (${r.package_json.dependencies.length}):** \`${r.package_json.dependencies.join(', ')}\``);
+    }
+    if (r.readme_excerpt) {
+      lines.push('', '<details><summary>README Excerpt</summary>', '', '```markdown', r.readme_excerpt, '```', '</details>');
+    }
+  }
+  lines.push('');
+  return lines.join('\n');
+}
+
+async function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  const slugs = opts.repos.map(normalizeRepoSlug).filter(Boolean);
+
+  if (opts.searchQuery) {
+    const q = encodeURIComponent(opts.searchQuery);
+    const search = await fetchJsonCached(
+      `https://api.github.com/search/repositories?q=${q}&sort=stars&order=desc&per_page=${opts.searchLimit}`,
+      { refresh: opts.refresh }
+    );
+    for (const item of search.items || []) {
+      if (item.full_name && !slugs.includes(item.full_name)) {
+        slugs.push(item.full_name);
+      }
+    }
+  }
+
+  if (slugs.length === 0) {
+    printUsage();
+    process.exit(1);
+  }
+
+  const results = [];
+  for (const slug of slugs) {
+    try {
+      results.push(await inspectRepo(slug, opts.refresh));
+    } catch (err) {
+      results.push({
+        slug,
+        url: `https://github.com/${slug}`,
+        description: `ERROR: ${err.message}`,
+        stars: 0,
+        forks: 0,
+        open_issues: 0,
+        language: 'n/a',
+        topics: [],
+        pushed_at: '',
+        license: { spdx: 'ERROR', status: err.message },
+        top_structure: [],
+        package_json: null,
+        readme_excerpt: null,
+      });
+    }
+  }
+
+  const payload = opts.jsonOut ? JSON.stringify(results, null, 2) + '\n' : renderMarkdown(results);
+  if (opts.outFile) {
+    fs.writeFileSync(path.resolve(opts.outFile), payload, 'utf8');
+    console.log(`Wrote ${results.length} repo dossier(s) to ${path.resolve(opts.outFile)}`);
+  } else {
+    process.stdout.write(payload);
+  }
+}
+
+main().catch((err) => {
+  console.error('Harvester failed:', err.message);
+  process.exit(1);
+});

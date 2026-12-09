@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Prepare a project with a small, technology-neutral planning scaffold.
+_SELF="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
+_PORTABLE_ROOT="$(cd "$(dirname "$_SELF")/.." && pwd)"
+# shellcheck source=../env.sh
+source "$_PORTABLE_ROOT/env.sh"
+
+TARGET_DIR=""
+INIT_GIT=1
+PROJECT_NAME=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --no-git) INIT_GIT=0 ;;
+    --name)
+      [ "$#" -ge 2 ] || { echo "Erreur: --name requiert une valeur." >&2; exit 1; }
+      PROJECT_NAME="$2"; shift ;;
+    --name=*) PROJECT_NAME="${1#--name=}" ;;
+    -h|--help)
+      echo "Usage: neon-project-init [project_dir] [--name NAME] [--no-git]"; exit 0 ;;
+    -*) echo "Option inconnue: $1" >&2; exit 1 ;;
+    *)
+      if [ -z "$TARGET_DIR" ]; then TARGET_DIR="$1"; else echo "Argument inattendu: $1" >&2; exit 1; fi ;;
+  esac
+  shift
+done
+
+TARGET_DIR="${TARGET_DIR:-$(pwd)}"
+mkdir -p "$TARGET_DIR"
+TARGET_DIR="$(cd "$TARGET_DIR" && pwd)"
+PROJECT_NAME="${PROJECT_NAME:-$(basename "$TARGET_DIR")}"
+
+if [ "$INIT_GIT" -eq 1 ] && [ ! -d "$TARGET_DIR/.git" ]; then
+  git -C "$TARGET_DIR" -c init.defaultBranch=main init -q
+  echo "[neon-project-init] Dépôt Git initialisé dans $TARGET_DIR"
+fi
+
+if [ ! -f "$TARGET_DIR/MASTER_PLAN.md" ]; then
+  cat << EOF_PLAN > "$TARGET_DIR/MASTER_PLAN.md"
+# Plan de travail — $PROJECT_NAME
+
+## Objectif
+Décrire le résultat attendu et les utilisateurs concernés.
+
+## Contraintes et conventions du projet
+- Lire et compléter à partir des consignes et de l’architecture existantes.
+
+## Critères d’acceptation
+- [ ] Définir des résultats observables avec l’utilisateur.
+
+## État initial
+- Résumer l’architecture, l’état Git, les risques et les commandes de validation disponibles.
+
+## Jalons
+- [ ] Analyse et conception
+- [ ] Réalisation
+- [ ] Vérification selon les commandes du projet
+- [ ] Documentation et livraison demandée
+
+## Décisions d’architecture
+- À compléter si le projet en a besoin.
+EOF_PLAN
+  echo "[neon-project-init] Plan de travail créé"
+fi
+
+if [ ! -f "$TARGET_DIR/COMPETITOR_AUDIT.md" ]; then
+  cat << EOF_AUDIT > "$TARGET_DIR/COMPETITOR_AUDIT.md"
+# Références et solutions comparables — $PROJECT_NAME
+
+La recherche comparative est facultative. Ne l’utiliser que si elle aide à répondre au besoin.
+
+## Références examinées
+| Projet ou source | Licence | Points utiles | Limites |
+| --- | --- | --- | --- |
+
+## Améliorations retenues
+| Besoin | Idée | Adaptation au projet | Coût et risques |
+| --- | --- | --- | --- |
+EOF_AUDIT
+  echo "[neon-project-init] Fichier de références créé"
+fi
+
+echo "[neon-project-init] Projet prêt : $TARGET_DIR"

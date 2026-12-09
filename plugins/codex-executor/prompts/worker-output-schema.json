@@ -1,0 +1,15 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["ok", "err"],
+  "properties": {
+    "ok": {
+      "type": "boolean",
+      "description": "True only if ordered changes and verification succeeded."
+    },
+    "err": {
+      "type": "string",
+      "description": "Empty string on success; concise 1-line blocker or error detail on failure."
+    }
+  }
+}

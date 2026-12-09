@@ -1,0 +1,29 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["status", "missing", "summary"],
+  "properties": {
+    "status": {
+      "type": "string",
+      "enum": ["COMPLETE", "INCOMPLETE", "VETO"],
+      "description": "COMPLETE when all features are built, self-healed, and green; INCOMPLETE when worker lanes still lack required features; VETO on major architectural defects."
+    },
+    "missing": {
+      "type": "array",
+      "description": "Specific missing deliverables per declared worker lane (empty on COMPLETE or VETO).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["lane", "directive"],
+        "properties": {
+          "lane": { "type": "string" },
+          "directive": { "type": "string" }
+        }
+      }
+    },
+    "summary": {
+      "type": "string",
+      "description": "Concise factual summary of tests/checks run, direct self-healing fixes applied, and remaining gaps if INCOMPLETE or VETO."
+    }
+  }
+}

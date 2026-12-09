@@ -1,0 +1,265 @@
+#!/usr/bin/env node
+/**
+ * neon-loop-checkpoint: Compact project checkpoint for the ChatGPT Luna orchestrator.
+ * Centralizes .env timing/cycle budget tracking alongside lanes, recent jobs, git state, and MASTER_PLAN.md.
+ */
+import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DEFAULT_CONFIG, loadPortableDotEnv } from '../plugins/codex-executor/server/codex-runner.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const PORTABLE_ROOT = path.resolve(path.dirname(fs.realpathSync(__filename)), '..');
+const ENV_FILE = path.join(PORTABLE_ROOT, '.env');
+loadPortableDotEnv(ENV_FILE);
+
+const DATA_DIR = path.join(PORTABLE_ROOT, 'plugins', 'codex-executor', 'data');
+const LOOPS_DIR = path.join(DATA_DIR, 'loops');
+
+const args = process.argv.slice(2);
+if (args.includes('-h') || args.includes('--help')) {
+  console.log(`Usage: neon-loop-checkpoint [project_dir] [--tick] [--reset-loop] [--json]
+  --tick        Incrémente le compteur de cycles de contrôle pour ce projet
+  --reset-loop  Réinitialise l'horloge et le compteur de cycles du projet
+  --json        Sortie JSON structurée`);
+  process.exit(0);
+}
+
+const jsonMode = args.includes('--json');
+const tickMode = args.includes('--tick');
+const resetLoop = args.includes('--reset-loop');
+const dirArg = args.find((a) => !a.startsWith('-'));
+const rawTargetDir = path.resolve(dirArg || process.cwd());
+let targetDir = rawTargetDir;
+try {
+  targetDir = fs.realpathSync(rawTargetDir);
+} catch {}
+
+const devHours = Math.max(0.25, Number(process.env.NEON_DEV_HOURS) || DEFAULT_CONFIG.supervision.dev_hours);
+const workerTimeoutSec = Math.min(
+  3600,
+  Math.max(15, Number(process.env.NEON_WORKER_TIMEOUT_SEC) || DEFAULT_CONFIG.supervision.worker_timeout_sec)
+);
+const checkIntervalMin = Math.max(
+  1,
+  Number(process.env.NEON_CHECK_INTERVAL_MINUTES) || Math.ceil(workerTimeoutSec / 60)
+);
+const devMinutes = Math.max(1, Number(process.env.NEON_DEV_MINUTES) || Math.round(devHours * 60));
+const checkIntervalSec = Math.max(
+  60,
+  Number(process.env.NEON_CHECK_INTERVAL_SEC) || workerTimeoutSec
+);
+const maxControlCycles = Math.max(
+  1,
+  Number(process.env.NEON_MAX_CONTROL_CYCLES) || Math.ceil(devMinutes / checkIntervalMin)
+);
+const enforceWaveCap = process.env.NEON_ENFORCE_WAVE_CAP === '1' || args.includes('--enforce-cycle-cap');
+
+function execGit(gitArgs) {
+  try {
+    return execFileSync('git', gitArgs, {
+      cwd: targetDir,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 5000,
+    }).trim();
+  } catch {
+    return null;
+  }
+}
+
+function readJsonSafe(p) {
+  try {
+    return JSON.parse(fs.readFileSync(p, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function updateLoopState(dir) {
+  const key = crypto.createHash('sha256').update(dir).digest('hex').slice(0, 12);
+  const statePath = path.join(LOOPS_DIR, `${key}.json`);
+  if (resetLoop) {
+    try {
+      fs.rmSync(statePath, { force: true });
+    } catch {}
+  }
+
+  const existing = resetLoop ? null : readJsonSafe(statePath);
+  const now = Date.now();
+  let state = existing || {
+    target_dir: dir,
+    started_at: new Date(now).toISOString(),
+    started_ms: now,
+    cycles_completed: 0,
+    last_check_at: null,
+  };
+
+  if (tickMode) {
+    fs.mkdirSync(LOOPS_DIR, { recursive: true });
+    state.cycles_completed = (state.cycles_completed || 0) + 1;
+    state.last_check_at = new Date(now).toISOString();
+    fs.writeFileSync(statePath, JSON.stringify(state, null, 2), 'utf8');
+  }
+
+  const elapsedMinutes = Math.round(((now - (state.started_ms || now)) / 60_000) * 10) / 10;
+  const elapsedHours = Math.round((elapsedMinutes / 60) * 100) / 100;
+  const remainingCycles = Math.max(0, maxControlCycles - (state.cycles_completed || 0));
+  const remainingMinutes = Math.max(0, Math.round((devMinutes - elapsedMinutes) * 10) / 10);
+  const remainingHours = Math.round((remainingMinutes / 60) * 100) / 100;
+  const budgetReached =
+    elapsedMinutes >= devMinutes || (enforceWaveCap && (state.cycles_completed || 0) >= maxControlCycles);
+
+  return {
+    paradigm: 'goal_driven_continuous',
+    primary_budget: 'dev_hours',
+    state_file: fs.existsSync(statePath) ? statePath : null,
+    started_at: state.started_at,
+    last_check_at: state.last_check_at,
+    waves_completed: state.cycles_completed || 0,
+    cycles_completed: state.cycles_completed || 0,
+    max_control_cycles: maxControlCycles,
+    enforce_wave_cap: enforceWaveCap,
+    remaining_cycles: remainingCycles,
+    watchdog_interval_minutes: checkIntervalMin,
+    elapsed_minutes: elapsedMinutes,
+    elapsed_hours: elapsedHours,
+    dev_budget_minutes: devMinutes,
+    dev_budget_hours: devHours,
+    remaining_minutes: remainingMinutes,
+    remaining_hours: remainingHours,
+    status: budgetReached ? 'BUDGET_REACHED' : 'CONTINUE',
+  };
+}
+
+function inspectMasterPlan(dir) {
+  const planPath = path.join(dir, 'MASTER_PLAN.md');
+  if (!fs.existsSync(planPath)) return { exists: false };
+  const lines = fs.readFileSync(planPath, 'utf8').split(/\r?\n/);
+  let done = 0;
+  let todo = 0;
+  const nextTodos = [];
+  for (const line of lines) {
+    if (/^\s*-\s+\[x\]/i.test(line)) done++;
+    else if (/^\s*-\s+\[\s\]/.test(line)) {
+      todo++;
+      if (nextTodos.length < 5) nextTodos.push(line.trim());
+    }
+  }
+  return { exists: true, path: planPath, done, todo, total: done + todo, next_todos: nextTodos };
+}
+
+function loadLanes() {
+  const raw = readJsonSafe(path.join(DATA_DIR, 'lanes.json'));
+  if (!raw) return [];
+  const normTarget = targetDir.replace(/\/+$/, '');
+  return Object.values(raw).filter(
+    (l) => !dirArg || String(l.cwd || '').replace(/\/+$/, '') === normTarget
+  );
+}
+
+function loadRecentJobs(limit = 8) {
+  const jobsDir = path.join(DATA_DIR, 'jobs');
+  if (!fs.existsSync(jobsDir)) return [];
+  const files = fs
+    .readdirSync(jobsDir)
+    .filter((f) => f.endsWith('.meta.json'))
+    .map((f) => {
+      const full = path.join(jobsDir, f);
+      let mtimeMs = 0;
+      try {
+        mtimeMs = fs.statSync(full).mtimeMs;
+      } catch {}
+      return { full, mtimeMs };
+    })
+    .sort((a, b) => a.mtimeMs - b.mtimeMs);
+  const reports = files
+    .map((entry) => readJsonSafe(entry.full))
+    .filter(Boolean)
+    .filter((r) => !dirArg || String(r.cwd || '').replace(/\/+$/, '') === targetDir.replace(/\/+$/, ''))
+    .slice(-limit)
+    .reverse();
+  return reports.map((r) => ({
+    job_id: r.job_id,
+    lane: r.cache_metrics?.lane || 'default',
+    status: r.status,
+    model: r.model,
+    guard_passed: r.guard_audit?.passed ?? true,
+    commands: r.observed_evidence?.commands_executed?.length ?? 0,
+    files_changed: r.observed_evidence?.files_changed?.length ?? 0,
+    cache_hit_pct: r.cache_metrics?.last_call_cache_hit_pct ?? null,
+    context_used_pct: r.cache_metrics?.context_used_pct ?? null,
+  }));
+}
+
+const isGit = execGit(['rev-parse', '--is-inside-work-tree']) === 'true';
+const summary = {
+  timestamp: new Date().toISOString(),
+  target_dir: targetDir,
+  supervision: {
+    env_file: fs.existsSync(ENV_FILE) ? ENV_FILE : null,
+    dev_hours: devHours,
+    dev_minutes: devMinutes,
+    worker_timeout_sec: workerTimeoutSec,
+    check_interval_minutes: checkIntervalMin,
+    check_interval_sec: checkIntervalSec,
+    max_control_cycles: maxControlCycles,
+  },
+  loop: updateLoopState(targetDir),
+  git: isGit
+    ? {
+        branch:
+          execGit(['rev-parse', '--abbrev-ref', 'HEAD']) ||
+          execGit(['symbolic-ref', '--short', 'HEAD']) ||
+          'unborn',
+        status: execGit(['status', '-sb'])?.split(/\r?\n/).slice(0, 20) || [],
+        diff_stat: execGit(['diff', '--stat']) || '',
+        recent_commits: execGit(['log', '-n', '5', '--oneline'])?.split(/\r?\n/) || [],
+      }
+    : { initialized: false, warning: 'Not a git repo — run `git init` for strict scope auto-revert!' },
+  master_plan: inspectMasterPlan(targetDir),
+  lanes: loadLanes().map((l) => ({
+    lane: l.lane,
+    thread_id: l.thread_id,
+    turns: l.turns,
+    context_tokens: l.last_context_tokens,
+    cache_hit_pct: l.last_call_cache_hit_pct,
+    last_status: l.last_status,
+  })),
+  recent_jobs: loadRecentJobs(),
+};
+
+if (jsonMode) {
+  console.log(JSON.stringify(summary, null, 2));
+} else {
+  console.log(`=== CHECKPOINT SUPERVISION (${summary.target_dir}) ===`);
+  console.log(
+    `BUDGET .env : ${summary.supervision.dev_hours}h (${summary.supervision.dev_minutes} min) · mode objectifs (worker timeout ${summary.supervision.worker_timeout_sec}s) · enchaînement immédiat (neon-wait-jobs)`
+  );
+  console.log(
+    `PROGRESSION : vague #${summary.loop.waves_completed} · écoulé ${summary.loop.elapsed_minutes}/${summary.loop.dev_budget_minutes} min (reste ${summary.loop.remaining_hours}h) -> ${summary.loop.status}`
+  );
+  if (!isGit) {
+    console.log(`GIT         : NOT INITIALIZED (warning: auto-revert limited in non-git dir)`);
+  } else {
+    console.log(`GIT BRANCH  : ${summary.git.branch}`);
+    console.log(`GIT STATUS  :\n  ${summary.git.status.join('\n  ')}`);
+    if (summary.git.diff_stat) console.log(`DIFF STAT   :\n${summary.git.diff_stat}`);
+  }
+  if (summary.master_plan.exists) {
+    console.log(`MASTER_PLAN : ${summary.master_plan.done}/${summary.master_plan.total} done (${summary.master_plan.todo} remaining)`);
+    for (const item of summary.master_plan.next_todos) console.log(`  ${item}`);
+  } else {
+    console.log(`MASTER_PLAN : MISSING (run neon-project-init "${targetDir}")`);
+  }
+  console.log(`WARM LANES  : ${summary.lanes.length}`);
+  for (const l of summary.lanes) {
+    console.log(`  - ${l.lane} | turns=${l.turns} | ctx=${l.context_tokens} | hit=${l.cache_hit_pct ?? 'n/a'}% | ${l.last_status}`);
+  }
+  console.log(`RECENT JOBS : ${summary.recent_jobs.length}`);
+  for (const j of summary.recent_jobs) {
+    console.log(`  - ${j.job_id} [${j.lane}] ${j.status} guard=${j.guard_passed} cmds=${j.commands} files=${j.files_changed}`);
+  }
+}

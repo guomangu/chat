@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+_SELF="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(cd "$(dirname "$_SELF")" && pwd)"
+PORTABLE_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=../env.sh
+source "$PORTABLE_ROOT/env.sh"
+
+QUICK=0
+LIVE=0
+for arg in "$@"; do
+  case "$arg" in
+    --quick) QUICK=1 ;;
+    --live) LIVE=1 ;;
+    -h|--help)
+      echo "Usage: neon-doctor [--quick] [--live]"
+      exit 0
+      ;;
+  esac
+done
+
+PASS=0
+WARN=0
+FAIL=0
+
+ok()   { echo "  [OK]   $*"; PASS=$((PASS+1)); }
+warn() { echo "  [WARN] $*"; WARN=$((WARN+1)); }
+fail() { echo "  [FAIL] $*"; FAIL=$((FAIL+1)); }
+
+echo "=== Diagnostic Stack Portable Neon + Codex Luna ==="
+echo "PORTABLE_ROOT : $PORTABLE_ROOT"
+echo "CODEX_HOME    : $CODEX_HOME"
+echo "CODEX_BIN     : $CODEX_BIN"
+echo "CONFIG .env   : ${NEON_DEV_HOURS}h (${NEON_DEV_MINUTES} min) · mode objectifs (neon-wait-jobs, worker timeout ${NEON_WORKER_TIMEOUT_SEC}s) · modèle ${CODEX_DEFAULT_MODEL} (${CODEX_DEFAULT_REASONING_EFFORT})"
+echo ""
+
+echo "[1/5] Prérequis système & binaires"
+if [ -f "$PORTABLE_ROOT/.env" ]; then
+  ok "Configuration centrale .env présente ($PORTABLE_ROOT/.env)"
+  _WORKER_TIMEOUT_MIN=$(( (NEON_WORKER_TIMEOUT_SEC + 59) / 60 ))
+  if [ "$CODEX_LANE_IDLE_MINUTES" -ge "$_WORKER_TIMEOUT_MIN" ] 2>/dev/null; then
+    ok "Cohérence cache (.env): lane TTL ${CODEX_LANE_IDLE_MINUTES}m >= worker timeout ${_WORKER_TIMEOUT_MIN}m (budget ${NEON_DEV_HOURS}h)"
+  else
+    warn "CODEX_LANE_IDLE_MINUTES (${CODEX_LANE_IDLE_MINUTES}m) < timeout worker (${_WORKER_TIMEOUT_MIN}m) — risque d'expiration cache entre vagues"
+  fi
+else
+  warn "$PORTABLE_ROOT/.env manquant -> lancer $PORTABLE_ROOT/install.sh"
+fi
+if command -v node >/dev/null 2>&1; then
+  NODE_V="$(node -v)"
+  NODE_MAJOR="${NODE_V#v}"; NODE_MAJOR="${NODE_MAJOR%%.*}"
+  if [ "$NODE_MAJOR" -ge 20 ]; then ok "Node.js $NODE_V"; else fail "Node.js $NODE_V (< 20)"; fi
+else
+  fail "Node.js manquant"
+fi
+command -v npm >/dev/null 2>&1 && ok "npm $(npm -v)" || fail "npm manquant"
+command -v git >/dev/null 2>&1 && ok "$(git --version)" || fail "git manquant"
+command -v curl >/dev/null 2>&1 && ok "curl disponible" || warn "curl manquant"
+command -v jq >/dev/null 2>&1 && ok "jq $(jq --version)" || warn "jq manquant (optionnel)"
+command -v rg >/dev/null 2>&1 && ok "rg ($(command -v rg))" || warn "rg indisponible"
+ok "Aucun IDE hôte requis"
+
+echo ""
+echo "[2/5] Codex CLI, Configuration & Sandbox Linux"
+if [ -x "$CODEX_BIN" ]; then
+  if [ "$CODEX_BIN" = "$PORTABLE_ROOT/runtime/node_modules/.bin/codex" ]; then
+    ok "Codex CLI portable: $("$CODEX_BIN" --version)"
+  else
+    ok "Codex CLI système ($CODEX_BIN): $("$CODEX_BIN" --version)"
+  fi
+else
+  fail "Codex CLI introuvable ($CODEX_BIN)"
+fi
+
+if [ -f "$CODEX_HOME/config.toml" ]; then
+  if [ -x "$CODEX_BIN" ] && "$CODEX_BIN" --strict-config --version >/dev/null 2>&1; then
+    ok "config.toml valide (--strict-config OK)"
+  else
+    fail "config.toml invalide pour Codex CLI"
+  fi
+else
+  fail "$CODEX_HOME/config.toml manquant"
+fi
+
+if [ -x "$CODEX_BIN" ] && "$CODEX_BIN" sandbox -- bash -c 'true' >/dev/null 2>&1; then
+  ok "Sandbox Linux (Landlock/execution) opérationnelle"
+else
+  warn "Sandbox Linux a échoué — vérifier les restrictions noyau/userns"
+fi
+
+AUTH_OK=0
+if [ -f "$CODEX_HOME/auth.json" ]; then
+  if [ -x "$CODEX_BIN" ] && "$CODEX_BIN" login status >/dev/null 2>&1; then
+    ok "Auth OAuth ChatGPT active ($CODEX_HOME/auth.json)"
+    AUTH_OK=1
+  else
+    warn "$CODEX_HOME/auth.json présent mais 'codex login status' signale une session inactive"
+  fi
+else
+  warn "Auth OAuth manquante ($CODEX_HOME/auth.json) -> Exécuter : $PORTABLE_ROOT/install.sh --sync-auth (ou neon-codex login)"
+fi
+
+echo ""
+echo "[3/5] Serveur MCP codex-worker & CLI globale"
+if [ -f "$PORTABLE_ROOT/plugins/codex-executor/server/index.mjs" ] && grep -q '^\[mcp_servers\.codex-worker\]' "$CODEX_HOME/config.toml" 2>/dev/null; then
+  ok "Serveur MCP codex-worker configuré dans $CODEX_HOME/config.toml"
+else
+  fail "Entrée MCP codex-worker absente — lancer $PORTABLE_ROOT/install.sh --sync-config"
+fi
+
+if [ -L "$HOME/.local/bin/neon-doctor" ] && [ "$(readlink -f "$HOME/.local/bin/neon-doctor")" = "$(readlink -f "$PORTABLE_ROOT/bin/neon-doctor")" ] && [ -x "$HOME/.local/bin/neon-wait-jobs" ] && [ -x "$HOME/.local/bin/neon-prod-verify" ] && [ -x "$HOME/.local/bin/neon-handoff" ]; then
+  ok "CLI globale exposée dans $HOME/.local/bin/neon-* (dont neon-wait-jobs, neon-prod-verify & neon-handoff)"
+else
+  warn "Commandes neon-* incomplètes ou non liées dans $HOME/.local/bin -> lancer $PORTABLE_ROOT/install.sh"
+fi
+
+echo ""
+echo "[4/5] Vérification du serveur MCP codex-worker"
+if [ "$QUICK" -eq 1 ]; then
+  if node "$PORTABLE_ROOT/plugins/codex-executor/server/test-mcp.mjs" --unit >/dev/null 2>&1; then
+    ok "Suite MCP offline + guardrails OK (--unit)"
+  else
+    fail "Échec suite MCP offline"
+  fi
+elif [ "$LIVE" -eq 1 ]; then
+  if [ "$AUTH_OK" -ne 1 ]; then
+    fail "Tests --live impossibles sans session OAuth active dans $CODEX_HOME/auth.json"
+  elif node "$PORTABLE_ROOT/plugins/codex-executor/server/test-mcp.mjs" --live; then
+    ok "Tests codex-executor (--live) réussis"
+  else
+    fail "Échec des tests codex-executor (--live)"
+  fi
+else
+  if node "$PORTABLE_ROOT/plugins/codex-executor/server/test-mcp.mjs" --unit; then
+    ok "Tests codex-executor (--unit) réussis"
+  else
+    fail "Échec des tests codex-executor (--unit)"
+  fi
+fi
+
+echo ""
+echo "[5/5] Surfaces Navigateur QA (optionnel)"
+if command -v curl >/dev/null 2>&1; then
+  BROWSEROS_BASE="${NEON_BROWSEROS_MCP_URL%/mcp}"
+  if curl -fsS --max-time 1 "$NEON_BROWSEROS_MCP_URL" >/dev/null 2>&1 || curl -s --max-time 1 -o /dev/null "$BROWSEROS_BASE" 2>/dev/null; then
+    ok "BrowserOS neo joignable sur $NEON_BROWSEROS_MCP_URL"
+  else
+    warn "BrowserOS neo hors ligne sur $NEON_BROWSEROS_MCP_URL (démarrer BrowserOS ou ignorer cette intégration facultative)"
+  fi
+  if curl -fsS --max-time 1 "${NEON_CDP_URL}/json/version" >/dev/null 2>&1; then
+    ok "Chrome DevTools CDP (a2a-gateway) joignable sur $NEON_CDP_URL"
+  else
+    warn "CDP Chrome $NEON_CDP_URL inactif (normal si Chrome remote-debugging non lancé)"
+  fi
+else
+  warn "Vérification navigateur ignorée (curl absent)"
+fi
+
+echo ""
+echo "=== Résumé : $PASS OK · $WARN avertissement(s) · $FAIL erreur(s) ==="
+if [ "$FAIL" -gt 0 ]; then
+  exit 1
+fi

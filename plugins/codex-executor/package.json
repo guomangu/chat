@@ -1,0 +1,19 @@
+{
+  "name": "neon-codex-worker",
+  "version": "1.1.0",
+  "description": "Portable MCP worker server for ChatGPT/Codex CLI with scoped execution, a Luna medium tester loop and persistent workspace cache lanes.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node server/index.mjs",
+    "test": "node server/test-mcp.mjs"
+  },
+  "keywords": [
+    "codex",
+    "mcp",
+    "orchestrator"
+  ]
+}

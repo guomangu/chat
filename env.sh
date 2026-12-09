@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# Portable environment loader for Neon + Codex Luna stack
+# Reads central settings from $PORTABLE_ROOT/.env while preserving explicit caller overrides.
+
+_NEON_SELF="${BASH_SOURCE[0]}"
+if command -v readlink >/dev/null 2>&1; then
+  _NEON_REAL="$(readlink -f "$_NEON_SELF" 2>/dev/null || printf '%s' "$_NEON_SELF")"
+else
+  _NEON_REAL="$_NEON_SELF"
+fi
+_NEON_ENV_DIR="$(cd "$(dirname "$_NEON_REAL")" && pwd)"
+
+export PORTABLE_ROOT="$_NEON_ENV_DIR"
+export CODEX_HOME="${PORTABLE_CODEX_HOME:-$PORTABLE_ROOT/codex-home}"
+
+_neon_load_dotenv() {
+  local env_file="$1"
+  [ -f "$env_file" ] || return 0
+  local line key val
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    case "$line" in
+      ''|'#'*) continue ;;
+    esac
+    # Trim leading whitespace
+    line="${line#"${line%%[![:space:]]*}"}"
+    case "$line" in
+      ''|'#'*) continue ;;
+      export[[:space:]]*) line="${line#export}"; line="${line#"${line%%[![:space:]]*}"}" ;;
+    esac
+    [[ "$line" == *=* ]] || continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    # Trim whitespace around key
+    key="${key%"${key##*[![:space:]]}"}"
+    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    # Trim leading whitespace on value
+    val="${val#"${val%%[![:space:]]*}"}"
+    if [[ "$val" =~ ^\"(.*)\"[[:space:]]*(#.*)?$ ]]; then
+      val="${BASH_REMATCH[1]}"
+    elif [[ "$val" =~ ^\'(.*)\'[[:space:]]*(#.*)?$ ]]; then
+      val="${BASH_REMATCH[1]}"
+    else
+      val="${val%%#*}"
+      val="${val%"${val##*[![:space:]]}"}"
+    fi
+    # Respect already exported non-empty caller overrides
+    if [ -z "${!key:-}" ] && [ -n "$val" ]; then
+      export "$key=$val"
+    fi
+  done < "$env_file"
+}
+
+_neon_load_dotenv "$PORTABLE_ROOT/.env"
+
+# Re-evaluate CODEX_HOME if PORTABLE_CODEX_HOME came from .env
+export CODEX_HOME="${PORTABLE_CODEX_HOME:-$PORTABLE_ROOT/codex-home}"
+
+if [ -x "$PORTABLE_ROOT/runtime/node_modules/.bin/codex" ]; then
+  export CODEX_BIN="$PORTABLE_ROOT/runtime/node_modules/.bin/codex"
+elif command -v codex >/dev/null 2>&1; then
+  export CODEX_BIN="$(command -v codex)"
+else
+  export CODEX_BIN="$PORTABLE_ROOT/runtime/node_modules/.bin/codex"
+fi
+
+# Supervision timing (goal-driven NEON_DEV_HOURS + NEON_WORKER_TIMEOUT_SEC; legacy cycle vars remain optional fallback)
+export NEON_DEV_HOURS="${NEON_DEV_HOURS:-5}"
+export NEON_WORKER_TIMEOUT_SEC="${NEON_WORKER_TIMEOUT_SEC:-1800}"
+export NEON_CHECK_INTERVAL_MINUTES="${NEON_CHECK_INTERVAL_MINUTES:-$(( (NEON_WORKER_TIMEOUT_SEC + 59) / 60 ))}"
+if [ -z "${NEON_DEV_MINUTES:-}" ]; then
+  if [[ "$NEON_DEV_HOURS" =~ ^[0-9]+$ ]]; then
+    export NEON_DEV_MINUTES=$((NEON_DEV_HOURS * 60))
+  elif command -v awk >/dev/null 2>&1; then
+    export NEON_DEV_MINUTES="$(awk -v h="$NEON_DEV_HOURS" 'BEGIN { m = int(h * 60 + 0.5); print (m > 0 ? m : 300) }')"
+  else
+    export NEON_DEV_MINUTES=300
+  fi
+fi
+export NEON_CHECK_INTERVAL_SEC="${NEON_CHECK_INTERVAL_SEC:-$NEON_WORKER_TIMEOUT_SEC}"
+if [ -z "${NEON_MAX_CONTROL_CYCLES:-}" ]; then
+  if [ "$NEON_CHECK_INTERVAL_MINUTES" -gt 0 ] 2>/dev/null; then
+    export NEON_MAX_CONTROL_CYCLES=$(( (NEON_DEV_MINUTES + NEON_CHECK_INTERVAL_MINUTES - 1) / NEON_CHECK_INTERVAL_MINUTES ))
+  else
+    export NEON_MAX_CONTROL_CYCLES=10
+  fi
+fi
+
+# Codex Luna + cache lane defaults
+export CODEX_DEFAULT_MODEL="${CODEX_DEFAULT_MODEL:-gpt-6-luna}"
+export CODEX_DEFAULT_REASONING_EFFORT="${CODEX_DEFAULT_REASONING_EFFORT:-medium}"
+export CODEX_APPROVAL_POLICY="${CODEX_APPROVAL_POLICY:-never}"
+export CODEX_SANDBOX_MODE="${CODEX_SANDBOX_MODE:-workspace-write}"
+export CODEX_AUTO_ROTATE_TOKENS="${CODEX_AUTO_ROTATE_TOKENS:-185000}"
+export CODEX_LANE_IDLE_MINUTES="${CODEX_LANE_IDLE_MINUTES:-90}"
+export CODEX_DEFAULT_MAX_COMMANDS="${CODEX_DEFAULT_MAX_COMMANDS:-250}"
+export CODEX_MAX_CONCURRENCY="${CODEX_MAX_CONCURRENCY:-3}"
+
+export NEON_BROWSEROS_MCP_URL="${NEON_BROWSEROS_MCP_URL:-http://127.0.0.1:9010/mcp}"
+export NEON_CDP_URL="${NEON_CDP_URL:-http://127.0.0.1:9222}"
+
+_prepend_path_once() {
+  local dir="$1"
+  [ -d "$dir" ] || return 0
+  case ":$PATH:" in
+    *":$dir:"*) ;;
+    *) export PATH="$dir:$PATH" ;;
+  esac
+}
+
+_prepend_path_once "$PORTABLE_ROOT/runtime/node_modules/.bin"
+_prepend_path_once "$PORTABLE_ROOT/bin"
+
+# Expose Codex's bundled ripgrep (rg) if host does not provide rg
+if ! command -v rg >/dev/null 2>&1; then
+  for _rg_bin in "$PORTABLE_ROOT"/runtime/node_modules/@openai/codex-linux-*/vendor/*/codex-path/rg; do
+    if [ -x "$_rg_bin" ]; then
+      _prepend_path_once "$(dirname "$_rg_bin")"
+      break
+    fi
+  done
+  unset _rg_bin
+fi
+
+unset _NEON_SELF _NEON_REAL _NEON_ENV_DIR
+unset -f _neon_load_dotenv _prepend_path_once

@@ -1,0 +1,155 @@
+#!/usr/bin/env node
+/**
+ * neon-wait-jobs: Reactive early-completion & max-cadence watcher for Codex async jobs.
+ * Exits immediately when all specified jobs reach a terminal state (.meta.json written),
+ * or when --max-wait seconds elapse (default: NEON_WORKER_TIMEOUT_SEC or 1800s from .env).
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DEFAULT_CONFIG, loadPortableDotEnv } from '../plugins/codex-executor/server/codex-runner.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const PORTABLE_ROOT = path.resolve(path.dirname(fs.realpathSync(__filename)), '..');
+loadPortableDotEnv(path.join(PORTABLE_ROOT, '.env'));
+
+const JOBS_DIR = path.join(PORTABLE_ROOT, 'plugins', 'codex-executor', 'data', 'jobs');
+const TERMINAL_STATUSES = new Set(['completed', 'failed', 'timed_out', 'guard_blocked', 'cancelled', 'interrupted']);
+
+function parseArgs(argv) {
+  let jobsArg = '';
+  let maxWaitSec = Math.max(
+    10,
+    Number(process.env.NEON_CHECK_INTERVAL_SEC) ||
+      Number(process.env.NEON_WORKER_TIMEOUT_SEC) ||
+      (Number(process.env.NEON_CHECK_INTERVAL_MINUTES) || DEFAULT_CONFIG.supervision.check_interval_minutes) * 60
+  );
+  let quiet = false;
+  let anyMode = false;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '-h' || a === '--help') {
+      console.log('Usage: neon-wait-jobs --jobs id1,id2,... [--any] [--max-wait SEC] [--quiet]');
+      process.exit(0);
+    } else if (a === '--jobs' && argv[i + 1]) {
+      jobsArg = argv[++i];
+    } else if (a.startsWith('--jobs=')) {
+      jobsArg = a.slice('--jobs='.length);
+    } else if (a === '--max-wait' && argv[i + 1]) {
+      maxWaitSec = Math.max(1, Number(argv[++i]) || maxWaitSec);
+    } else if (a.startsWith('--max-wait=')) {
+      maxWaitSec = Math.max(1, Number(a.slice('--max-wait='.length)) || maxWaitSec);
+    } else if (a === '--any') {
+      anyMode = true;
+    } else if (a === '--quiet') {
+      quiet = true;
+    }
+  }
+  const jobs = jobsArg
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (jobs.length === 0) {
+    // Auto-detect active jobs: .jsonl without a terminal .meta.json modified in the last 2 hours
+    try {
+      const files = fs.readdirSync(JOBS_DIR);
+      const cutoff = Date.now() - 2 * 3600 * 1000;
+      for (const f of files) {
+        if (!f.endsWith('.jsonl')) continue;
+        const id = f.slice(0, -'.jsonl'.length);
+        const st = fs.statSync(path.join(JOBS_DIR, f));
+        if (st.mtimeMs < cutoff) continue;
+        const meta = readMeta(id);
+        if (!meta || !TERMINAL_STATUSES.has(meta.status)) jobs.push(id);
+      }
+    } catch {}
+  }
+  return { jobs: [...new Set(jobs)], maxWaitSec, quiet, anyMode };
+}
+
+function readMeta(jobId) {
+  try {
+    const p = path.join(JOBS_DIR, `${jobId}.meta.json`);
+    if (!fs.existsSync(p)) return null;
+    return JSON.parse(fs.readFileSync(p, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function summarizeMeta(jobId, meta) {
+  if (!meta) return { job_id: jobId, status: 'running' };
+  return {
+    job_id: jobId,
+    lane: meta.cache_metrics?.lane ?? meta.lane ?? null,
+    status: meta.status,
+    exit_code: meta.exit_code ?? null,
+    duration_ms: meta.duration_ms ?? null,
+    guard_passed: meta.guard_audit?.passed ?? null,
+    commands: meta.guard_audit?.commands_count ?? null,
+    files_changed: Array.isArray(meta.observed_evidence?.files_changed) ? meta.observed_evidence.files_changed.length : null,
+    worker_ack: meta.worker_ack ?? null,
+  };
+}
+
+function inspectAll(jobIds) {
+  const results = jobIds.map((id) => ({ id, meta: readMeta(id) }));
+  const done = results.filter((r) => r.meta && TERMINAL_STATUSES.has(r.meta.status));
+  const running = results.filter((r) => !r.meta || !TERMINAL_STATUSES.has(r.meta.status));
+  return { results, done, running };
+}
+
+const { jobs, maxWaitSec, quiet, anyMode } = parseArgs(process.argv.slice(2));
+const startedAt = Date.now();
+const initiallyRunning = new Set(inspectAll(jobs).running.map((r) => r.id));
+
+if (jobs.length === 0) {
+  console.log(JSON.stringify({ all_done: true, reason: 'no_jobs_specified_or_active', elapsed_sec: 0, jobs: [] }, null, 2));
+  process.exit(0);
+}
+
+let finished = false;
+let watcher = null;
+let pollTimer = null;
+let deadlineTimer = null;
+
+function finish(reason) {
+  if (finished) return;
+  finished = true;
+  if (watcher) {
+    try { watcher.close(); } catch {}
+  }
+  if (pollTimer) clearInterval(pollTimer);
+  if (deadlineTimer) clearTimeout(deadlineTimer);
+
+  const { results, done, running } = inspectAll(jobs);
+  const payload = {
+    all_done: running.length === 0,
+    reason,
+    elapsed_sec: Math.round((Date.now() - startedAt) / 1000),
+    done_count: done.length,
+    running_count: running.length,
+    running_jobs: running.map((r) => r.id),
+    jobs: results.map((r) => summarizeMeta(r.id, r.meta)),
+  };
+  if (!quiet) console.log(JSON.stringify(payload, null, 2));
+  process.exit(0);
+}
+
+function checkNow() {
+  const { done, running } = inspectAll(jobs);
+  if (running.length === 0) finish('all_jobs_finished');
+  else if (anyMode && done.some((r) => initiallyRunning.has(r.id))) finish('any_job_finished');
+}
+
+fs.mkdirSync(JOBS_DIR, { recursive: true });
+checkNow();
+
+try {
+  watcher = fs.watch(JOBS_DIR, (_ev, filename) => {
+    if (!filename || filename.endsWith('.meta.json')) checkNow();
+  });
+} catch {}
+
+pollTimer = setInterval(checkNow, 1000);
+deadlineTimer = setTimeout(() => finish('max_wait_reached'), maxWaitSec * 1000);
