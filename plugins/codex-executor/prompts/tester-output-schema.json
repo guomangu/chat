@@ -1,7 +1,7 @@
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["status", "missing", "summary"],
+  "required": ["status", "missing", "summary", "evidence", "learnings"],
   "properties": {
     "status": {
       "type": "string",
@@ -24,6 +24,20 @@
     "summary": {
       "type": "string",
       "description": "Concise factual summary of tests/checks run, direct self-healing fixes applied, and remaining gaps if INCOMPLETE or VETO."
+    },
+    "evidence": {
+      "type":"array",
+      "description":"For every acceptance criterion marked PASS, include direct command evidence. COMPLETE requires at least one passing evidence record.",
+      "items": {"type":"object","additionalProperties":false,"required":["criterion","command_executed","exit_code","evidence_excerpt","verdict"],"properties":{
+        "criterion":{"type":"string"},"command_executed":{"type":"string"},"exit_code":{"type":"integer"},
+        "evidence_excerpt":{"type":"string"},"verdict":{"type":"string","enum":["PASS","FAIL","BLOCKED_ENV"]}
+      }}
+    },
+    "learnings": {
+      "type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","scope_paths","symptom","root_cause","rule","evidence_cmd","confidence"],"properties":{
+        "kind":{"type":"string","enum":["PITFALL","BEST_PRACTICE","INVARIANT","ENV_QUIRK"]},"scope_paths":{"type":"array","items":{"type":"string"}},
+        "symptom":{"type":"string"},"root_cause":{"type":"string"},"rule":{"type":"string"},"evidence_cmd":{"type":"string"},"confidence":{"type":"string","enum":["HIGH","MEDIUM"]}
+      }}
     }
   }
 }

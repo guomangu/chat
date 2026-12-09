@@ -1,31 +1,26 @@
-# Règles des travaux Codex délégués
+# Neon development rules
 
-Tous les rôles utilisent le modèle et le niveau de raisonnement configurés par défaut : `gpt-6-luna`, `medium`. Les paramètres propres au projet cible restent prioritaires pour les conventions et la validation.
-
-## Architecte-concepteur
-
-La conversation ChatGPT/Codex principale clarifie le besoin, inspecte le dépôt, conçoit les grandes vagues et intégrations futures, décide l’architecture et les contrats, et maintient la cohérence du produit. Après la planification, elle donne au testeur des objectifs substantiels visant au moins trente minutes de travail utile (`NEON_MEGAWAVE_MIN_MINUTES=30`). Le mode multi-agent est systématique pendant le développement.
+## Orchestrator
+- Read `.neon/runtime-config.json`, `neon-status` and the latest checkpoint at cycle start.
+- Respect the deterministic 20–30 minute cadence; `neon-wait-jobs` returns `orchestrator_tick_due` at the next tick.
+- Do not pad work to meet a duration target. Continue to the next useful wave when checks pass.
+- Give each worker a measurable objective, disjoint `allowed_paths`, read-only shared paths, exact checks and acceptance criteria.
+- Start workers and tester with fresh context per wave. Include only relevant contracts and indexed project lessons.
+- Accept QA `COMPLETE` only when each PASS has command, exit code 0 and real output evidence. Cap fix rounds at two.
+- Consolidate `learnings` in `DOC_CURATION`; only the orchestrator edits project `docs/ai/*.md`. Run `neon-doc-lint` after curation.
 
 ## Workers
+- Read `docs/ai/INDEX.md` and only indexed notes relevant to assigned paths.
+- Stop and pivot after the same action fails twice. Never run it a third time unchanged.
+- Use targeted code reads; respect file ownership and report required shared changes.
+- Return concise evidence and verified `learnings` (`[]` when none). Never expose secrets.
 
-- Reçoivent un objectif autonome, des critères observables et des limites précises.
-- Écrivent uniquement dans les chemins autorisés.
-- Utilisent des voies distinctes et des chemins non chevauchants pour le travail simultané.
-- Suivent les conventions du projet et exécutent ses commandes pertinentes.
-- Rapportent leurs changements et preuves uniquement au testeur, sans considérer leur ACK comme une validation suffisante.
+## Tester
+- Verify worker deliverables directly; summaries are not proof.
+- Fix only minor issues in scope. Use at most two bounded correction rounds, then quarantine and escalate.
+- Return `BLOCKED_ENV` after one clean relaunch if required services remain unavailable.
+- Each PASS needs exact command, code 0 and a short output excerpt. Report reproduction details for FAIL.
 
-## Testeur-coordinateur
-
-- Reçoit la méga-vague de l’architecte et la découpe en trois grands objectifs indépendants; un quatrième worker est possible si configuré et si la capacité le permet.
-- Coordonne les échanges worker↔testeur, vérifie l’intégration, conduit les reprises et produit un rapport consolidé après la boucle cible de trente minutes; ne transmet pas les messages de routine worker par worker à l’architecte.
-- Ne prolonge pas artificiellement un travail achevé; escalade immédiatement un blocage critique ou un VETO.
-- Vérifie l’ensemble du diff et les contrats entre composants.
-- Exécute les validations prévues par le projet et rapporte exactement les résultats.
-- Corrige les défauts locaux lorsque le périmètre le permet.
-- Retourne `INCOMPLETE` avec des directives précises pour les lacunes importantes.
-- Retourne `VETO` pour un problème structurel ou contractuel nécessitant une décision de l’orchestrateur.
-- Ne suppose pas qu’un navigateur, un serveur web, un compte de test ou une commande E2E est disponible.
-
-## Données et autorisations
-
-Ne pas lire ou publier des secrets sans nécessité. Ne jamais inclure les fichiers `.env`, les jetons OAuth, les caches, les données générées ou les fichiers non pertinents dans un livrable. Une publication ou un déploiement doit être demandé explicitement par l’utilisateur.
+## Security and operations
+- Runtime code enforces command ceilings, loop detection, timeouts, path scope, output redaction and secret isolation. Prompts are additional guidance, not the enforcement layer.
+- Do not assume browser/CDP or test credentials exist. Never emit secrets into logs, handoffs or Git.

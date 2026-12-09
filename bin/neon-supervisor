@@ -1,0 +1,42 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { writeRuntimeConfig } from '../plugins/codex-executor/server/config-runtime.mjs';
+
+const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
+const stateFile=path.join(root,'.neon','state.json');
+const config=writeRuntimeConfig(root,process.env);
+const args=process.argv.slice(2); const once=args.includes('--once');
+const forced=args.find(x=>x.startsWith('--reason='))?.slice(9)||null;
+fs.mkdirSync(path.dirname(stateFile),{recursive:true});
+let state={}; try{state=JSON.parse(fs.readFileSync(stateFile,'utf8'));}catch{}
+const now=Date.now();
+state.session_started_at ||= new Date(now).toISOString();
+state.last_orchestrator_run_at ||= new Date(now).toISOString();
+state.next_orchestrator_due_at ||= new Date(Date.parse(state.last_orchestrator_run_at)+config.NEON_ORCHESTRATOR_INTERVAL_MIN*60000).toISOString();
+const elapsedSec=Math.max(0,Math.floor((now-Date.parse(state.session_started_at))/1000));
+const budgetSec=config.NEON_DEV_HOURS*3600; const remainingSec=Math.max(0,budgetSec-elapsedSec);
+const dueAt=Date.parse(state.next_orchestrator_due_at);
+const incident=Object.entries(state.jobs||{}).find(([id,job])=>id!==state.last_incident_job_id&&['failed_loop_detected','failed_no_progress','interrupted'].includes(job.status));
+const waveCompleted=state.wave_completed_at && state.wave_completed_at!==state.last_wave_observed_at;
+const dueReason=forced || (elapsedSec>=budgetSec?'session_budget_reached':incident?'worker_incident':waveCompleted?'wave_completed':now>=dueAt?'orchestrator_interval_elapsed':null);
+if(dueReason){
+  state.last_tick_due_at=new Date(now).toISOString(); state.last_tick_reason=dueReason;
+  if(waveCompleted)state.last_wave_observed_at=state.wave_completed_at;
+  if(incident)state.last_incident_job_id=incident[0];
+  state.last_orchestrator_run_at=new Date(now).toISOString();
+  state.next_orchestrator_due_at=new Date(now+config.NEON_ORCHESTRATOR_INTERVAL_MIN*60000).toISOString();
+  if(dueReason==='session_budget_reached'){
+    state.state='HALTED_BUDGET';
+    const out=spawnSync(path.join(root,'bin','neon-handoff'),[process.cwd(),'--reason','session_budget_reached','--json'],{cwd:root,encoding:'utf8'});
+    state.final_handoff_status=out.status===0?'created':'failed'; state.final_handoff_output=out.stdout?.trim()||null;
+  }
+  fs.writeFileSync(stateFile,JSON.stringify(state,null,2)+'\n',{mode:0o600});
+  console.log(JSON.stringify({status:'orchestrator_tick_due',reason:dueReason,elapsed_sec:elapsedSec,budget_remaining_sec:remainingSec,next_orchestrator_due_at:state.next_orchestrator_due_at,session_state_file:stateFile,orchestrator_invocation:'required_by_host'},null,2));
+  process.exitCode=10;
+}
+state.next_orchestrator_due_at=new Date(Math.min(dueAt,Date.parse(state.last_orchestrator_run_at)+config.NEON_ORCHESTRATOR_MAX_INTERVAL_MIN*60000)).toISOString();
+fs.writeFileSync(stateFile,JSON.stringify(state,null,2)+'\n',{mode:0o600});
+console.log(JSON.stringify({status:'waiting',elapsed_sec:elapsedSec,budget_remaining_sec:remainingSec,next_orchestrator_due_at:state.next_orchestrator_due_at,session_state_file:stateFile,mode:once?'once':'poll'},null,2));

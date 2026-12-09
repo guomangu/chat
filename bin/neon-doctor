@@ -9,12 +9,16 @@ source "$PORTABLE_ROOT/env.sh"
 
 QUICK=0
 LIVE=0
+PREFLIGHT=0
+PREFLIGHT_DIR="$PWD"
 for arg in "$@"; do
   case "$arg" in
     --quick) QUICK=1 ;;
     --live) LIVE=1 ;;
+    --preflight) PREFLIGHT=1 ;;
+    --preflight=*) PREFLIGHT=1; PREFLIGHT_DIR="${arg#--preflight=}" ;;
     -h|--help)
-      echo "Usage: neon-doctor [--quick] [--live]"
+      echo "Usage: neon-doctor [--quick] [--live] [--preflight[=PROJECT_DIR]]"
       exit 0
       ;;
   esac
@@ -99,6 +103,38 @@ if [ -f "$CODEX_HOME/auth.json" ]; then
   fi
 else
   warn "Auth OAuth manquante ($CODEX_HOME/auth.json) -> Exécuter : $PORTABLE_ROOT/install.sh --sync-auth (ou neon-codex login)"
+fi
+
+if [ "$PREFLIGHT" -eq 1 ]; then
+  echo ""
+  echo "[Preflight] Répertoire: $PREFLIGHT_DIR"
+  if node "$PORTABLE_ROOT/bin/neon-runtime-config" >/dev/null && node -e "const c=JSON.parse(require('fs').readFileSync(process.argv[1])); if(!c.version||Object.keys(c).some(k=>/^(GITHUB_TOKEN|.*PASSWORD|.*SECRET|.*_KEY|.*_TOKEN)$/.test(k))) process.exit(1)" "$PORTABLE_ROOT/.neon/runtime-config.json"; then
+    ok "runtime-config.json présent, valide et sans clé secrète"
+  else
+    fail "runtime-config.json manquant ou invalide"
+  fi
+  if [ -d "$PREFLIGHT_DIR" ] && df -Pk "$PREFLIGHT_DIR" | awk 'NR==2 { exit ($4 < 1048576) }'; then
+    ok "Espace disque disponible >= 1 Gio"
+  else
+    fail "Espace disque insuffisant ou répertoire absent"
+  fi
+  if [ -d "$PREFLIGHT_DIR/.git" ] || git -C "$PREFLIGHT_DIR" rev-parse --git-dir >/dev/null 2>&1; then
+    if [ -z "$(git -C "$PREFLIGHT_DIR" status --porcelain)" ]; then ok "Dépôt Git propre"; else fail "Dépôt Git modifié; intégrer ou isoler les changements avant la vague"; fi
+  else
+    fail "Dépôt Git absent dans le répertoire cible"
+  fi
+  if command -v lsof >/dev/null 2>&1; then
+    for port in 9222 9010; do
+      pid="$(lsof -tiTCP:"$port" -sTCP:LISTEN 2>/dev/null | head -n 1 || true)"
+      if [ -z "$pid" ]; then ok "Port $port libre"; else
+        stat="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+        case "$stat" in Z*) fail "Processus zombie PID $pid sur le port $port" ;; *) ok "Port $port servi par PID $pid (état $stat)" ;; esac
+      fi
+    done
+  else
+    warn "lsof absent; ports 9222/9010 non inspectés"
+  fi
+  if node "$PORTABLE_ROOT/bin/neon-doc-lint" "$PREFLIGHT_DIR" >/dev/null 2>&1; then ok "Santé doc-gardener OK"; else warn "Notes docs/ai absentes ou à curer (voir neon-doc-lint)"; fi
 fi
 
 echo ""

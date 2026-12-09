@@ -1,93 +1,50 @@
 import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { RUNTIME_DEFAULTS } from './config-runtime.mjs';
+import { appendLearnings, auditAiDocs } from './doc-gardener.mjs';
+import { commitOwnedChanges, createIntegrationWorktree, createLaneWorktree, finalizeIntegration, mergeLaneBranches, removeWorktree } from './lane-isolation.mjs';
+import { buildTesterTask, parseTesterVerdict, planTasksWithTester } from './wave-contracts.mjs';
+export { parseTesterVerdict, planTasksWithTester } from './wave-contracts.mjs';
 
-export function parseTesterVerdict(rawOrObj, workerLanes) {
-  if (!rawOrObj || (typeof rawOrObj !== 'string' && typeof rawOrObj !== 'object')) {
-    return { status: 'VETO', missing: [], summary: 'Tester produced no structured verdict.' };
-  }
-  try {
-    const parsed =
-      typeof rawOrObj === 'object' ? rawOrObj : JSON.parse(String(rawOrObj).trim());
-    const validStatus = ['COMPLETE', 'INCOMPLETE', 'VETO'].includes(parsed?.status)
-      ? parsed.status
-      : 'VETO';
-    const laneSet = new Set(workerLanes);
-    const missing = Array.isArray(parsed?.missing)
-      ? parsed.missing
-          .filter(
-            (m) =>
-              m &&
-              typeof m.lane === 'string' &&
-              typeof m.directive === 'string' &&
-              m.directive.trim() &&
-              laneSet.has(m.lane.trim())
-          )
-          .map((m) => ({ lane: m.lane.trim(), directive: m.directive.trim() }))
-      : [];
-    return {
-      status: validStatus,
-      missing,
-      summary: typeof parsed?.summary === 'string' ? parsed.summary.trim() : '',
-    };
-  } catch {
-    return {
-      status: 'VETO',
-      missing: [],
-      summary: `Unparseable tester output: ${String(rawOrObj).slice(0, 240)}`,
-    };
-  }
+function gitText(cwd, args) {
+  return execFileSync('git', args, { cwd, encoding:'utf8', stdio:['ignore','pipe','pipe'] }).trim();
 }
 
-function buildTesterTask({ acceptanceCriteria, round, workerResults, workerLanes, isFinalAllowedRound }) {
-  const workerSummary = workerResults
-    .map((r) => {
-      const files = r.report?.observed_evidence?.files_changed?.length ?? 0;
-      const ack = r.report?.worker_ack ? JSON.stringify(r.report.worker_ack) : 'none';
-      const guard = r.report?.guard_audit?.passed ?? false;
-      return `- lane="${r.lane}" status=${r.report?.status || 'unknown'} guard=${guard} files=${files} ack=${ack}`;
-    })
-    .join('\n');
-
-  const lines = [
-    `Role: Testeur-Contrôleur (Consolidated QA, Direct Self-Healing Fixes & Gap Feedback — Round ${round + 1}).`,
-    `Declared worker lanes: ${workerLanes.join(', ')}.`,
-    `Worker outcomes from this round:\n${workerSummary}`,
-    acceptanceCriteria
-      ? `Locked Acceptance Criteria & Architecture Contracts:\n${acceptanceCriteria}`
-      : 'Audit all changed deliverables across lanes for cross-layer contract alignment, modularity, typecheck, lint, and tests.',
-    'Instructions:',
-    '1. Inspect git status/diff and audit all worker deliverables together in one grouped pass (contracts, line limits, typecheck, lint, tests, build).',
-    `1b. Human-Like Live E2E & BrowserOS neo QA: you have the native \`browseros-neo\` MCP server (${process.env.NEON_BROWSEROS_MCP_URL || 'http://127.0.0.1:9010/mcp'}) configured in Codex — call its MCP tools (\`tab_groups\`, \`tabs\`, \`navigate\`, \`snapshot\`, \`act\`, \`read\`, \`run\`, and \`screenshot\` ONLY if explicitly authorized in acceptanceCriteria) directly (do NOT raw-curl \`/mcp\`). First read the target project's \`.env\` (\`PORT\`, \`API_PORT\`, \`EXPO_PUBLIC_API_URL\`) to find the live Web & API URLs. Then test the running application like a real human user: check \`tab_groups\` and \`tabs\` FIRST to reuse the single existing project tab group (or create ONE group for the project if none exists) and reuse an existing tab inside it via \`navigate\` with \`tabId\` — NEVER create a new tab group per iteration or leave orphan tabs/groups open; log in via \`/login\` using env \`NEON_TESTER_ADMIN_EMAIL\` / \`NEON_TESTER_ADMIN_PASSWORD\` (never echo secrets to logs/git), click through menus/tabs, open newly developed Studio routes and public Canvas/site views, fill and submit forms, and trigger interactive widgets using DOM tags and accessibility snapshots (\`snapshot\`/\`act\`/\`read\`/\`run\`) — use \`screenshot\` ONLY when explicitly authorized in acceptanceCriteria.`,
-    '1c. Mandatory Console, Runtime & CORS/Network Gate (ZERO-TOLERANCE): on EVERY visited route and after every click/submit, check browser console logs, uncaught page errors (e.g., `Uncaught TypeError: Failed to set an indexed property ... on CSSStyleDeclaration` caused by unflattened `style={[...]}` arrays on web DOM elements, React hydration mismatches), and network requests (`net::ERR_FAILED`, CORS `Access-Control-Allow-Origin` blocks between web origin and API origin, unexpected 4xx/5xx). Any uncaught runtime error, CSSStyleDeclaration error, or CORS/network failure is an automatic blocker that MUST be fixed in place (e.g. `StyleSheet.flatten(...)`, `CORS_ORIGINS` / API URL alignment) or bounced via INCOMPLETE before returning COMPLETE.',
-    '2. Fix any minor/local bugs, test failures, or small mismatches DIRECTLY IN PLACE and re-verify inside this warm thread (never bounce small fixes to workers).',
-    isFinalAllowedRound
-      ? '3. This is the final loop round: return status="COMPLETE" if all checks pass, or "VETO" if critical blockers/gaps remain.'
-      : '3. Return JSON strictly matching schema: status="COMPLETE" if complete & green; status="INCOMPLETE" with missing=[{lane, directive}] ONLY if substantial declared features are still missing on specific worker lanes; status="VETO" for major architectural/contract flaws.',
-  ];
-  return lines.join('\n\n');
-}
-
-export async function planTasksWithTester(runner, cwd, objective, testerLane, params) {
-  const prompt = [
-    `Role: Testeur-Contrôleur (Mini-Orchestrator Planning Step).`,
-    `Massive Objective from Concepteur:\n${objective}`,
-    `Split this objective into exactly 3 DISJOINT worker tasks (max 3 concurrent workers to match the configured Luna architecture) with non-overlapping allowed_paths and clear forbidden_paths.`,
-    `Return ONLY valid JSON: {"tasks":[{"id":"core-engine","lane":"core-engine","allowed_paths":["..."],"forbidden_paths":["..."],"task":"..."}]}`,
-  ].join('\n\n');
-  const rep = await runner.runTask(
-    {
-      mode: 'exec', cwd, lane: testerLane, task: prompt, sandbox: 'read-only',
-      use_silent_worker_prompt: false, model: params.model, profile: params.profile,
-      reasoning_effort: params.reasoning_effort, timeout_sec: 600, max_commands: 40,
-      session_mode: 'auto', strict_guard: true, async: false,
-    },
-    () => {}
-  );
-  const raw = rep.structured_output ?? (typeof rep.worker_ack?.raw === 'string' ? rep.worker_ack.raw : rep.last_agent_message || '');
-  const obj = typeof raw === 'object' ? raw : JSON.parse(String(raw).replace(/^```json\s*|\s*```$/g, '').trim());
-  if (!Array.isArray(obj?.tasks) || obj.tasks.length === 0) throw new Error('Tester failed to plan worker tasks from objective.');
-  return obj.tasks.slice(0, 3);
+export async function runIsolatedBatch(runner, repo, worktreesDir, waveId, tasks, params, onProgress) {
+  if (gitText(repo,['rev-parse','--is-inside-work-tree']) !== 'true') throw new Error('Worktree isolation requires a Git repository.');
+  const status=gitText(repo,['status','--porcelain','--untracked-files=all']).split(/\r?\n/).filter((line)=>line && !line.slice(3).replaceAll('\\','/').startsWith('.neon/'));
+  if(status.length)throw new Error('Worktree isolation requires a clean starting tree; preserve or commit existing changes before launching this wave.');
+  const base=gitText(repo,['rev-parse','HEAD']);
+  const lanes=[];
+  const isolatedTasks=tasks.map((task)=>{
+    const worktree=createLaneWorktree(repo,worktreesDir,waveId,task.lane,base);lanes.push({task,worktree});
+    return {...task,cwd:worktree.path,readonly_paths:task.readonly_paths||[],session_mode:'fresh'};
+  });
+  const batch=await runner.runBatch({...params,cwd:repo,tasks:isolatedTasks,session_mode:'fresh'},onProgress);
+  const branches=[];
+  for(const result of batch.results){
+    const lane=lanes.find((x)=>x.task.lane===result.lane);if(!lane)continue;
+    const report=result.report||{};
+    const commit=report.status==='completed'
+      ? commitOwnedChanges(lane.worktree.path,lane.task.allowed_paths,lane.task.readonly_paths,`Neon ${waveId} ${lane.task.lane}`)
+      : {passed:false,ownership:{passed:false,rejected_paths:[]},commit:null};
+    if(!commit.passed){
+      report.status=commit.ownership?.rejected_paths?.length?'guard_blocked':'failed';
+      report.guard_audit={...report.guard_audit,passed:false,ownership_rejected_paths:commit.ownership?.rejected_paths||[],integration_error:commit.error||null};
+      result.report=report;
+    }else if(commit.commit){branches.push(lane.worktree.branch);}
+  }
+  const integrated=mergeLaneBranches(repo,branches);
+  if(!integrated.passed)throw new Error(`Lane integration conflict at ${integrated.conflict_branch}: ${integrated.error}`);
+  const completed=batch.results.filter((r)=>r.report?.status==='completed').length;
+  const guardBlocked=batch.results.filter((r)=>r.report?.status==='guard_blocked').length;
+  const failed=batch.results.length-completed-guardBlocked;
+  batch.status=failed===0&&guardBlocked===0?'completed':'failed';
+  batch.summary={...batch.summary,completed,failed,guard_blocked:guardBlocked,all_guards_passed:guardBlocked===0};
+  for(const lane of lanes)removeWorktree(repo,lane.worktree);
+  return {batch,base,integration_branch:gitText(repo,['branch','--show-current'])};
 }
 
 export async function runWavePipelineImpl(runner, params, onProgress) {
@@ -123,7 +80,7 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
   if (taskByLane.has(testerLane)) {
     throw new Error(`Tester lane "${testerLane}" must be distinct from worker lanes.`);
   }
-  const maxLoops = Math.min(Math.max(Number(tester.max_loops ?? 2), 0), 5);
+  const maxLoops = Math.min(Math.max(Number(tester.max_loops ?? RUNTIME_DEFAULTS.NEON_MAX_FIX_ROUNDS_PER_WAVE), 0), 2);
   const defaultTesterAllowed = [...new Set(normalizedTasks.flatMap((t) => t.allowed_paths || []))];
   const testerAllowedPaths = Array.isArray(tester.allowed_paths) && tester.allowed_paths.length
     ? tester.allowed_paths
@@ -165,6 +122,17 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
   };
   runner.jobs.set(jobId, pipelineJob);
 
+  const setFsm = (next, details = {}) => {
+    if (!runner.stateStore) return;
+    const current = runner.stateStore.read().state || 'IDLE';
+    if (['COMPLETED','HALTED_BUDGET','HALTED_ERROR'].includes(current)) runner.stateStore.write({ state:'IDLE', jobs:runner.stateStore.read().jobs || {} });
+    const state = runner.stateStore.read().state || 'IDLE';
+    if (state === 'IDLE' && next === 'ORCHESTRATOR_PLAN') {
+      runner.stateStore.transition('PREFLIGHT', { wave_id:jobId, reason:'wave_started' });
+    }
+    runner.stateStore.transition(next, { wave_id:jobId, ...details });
+  };
+
   const appendEvent = (event) => {
     pipelineJob.eventCount++;
     pipelineJob.lastEventAt = Date.now();
@@ -180,23 +148,46 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
     let allGuardsPassed = true;
     const roundHistory = [];
     let finalVerdict = { status: 'VETO', missing: [], summary: 'Pipeline did not complete.' };
+    let integrationWorktree=null;
+    let integrationCwd=cwd;
+    const worktreesDir=path.join(runner.dataDir,'worktrees',crypto.createHash('sha256').update(cwd).digest('hex').slice(0,12));
 
-    const recordReport = (report) => {
+    let learningsAdded = 0;
+    const recordReport = (report, role = 'worker') => {
       if (!report) return;
       totalCommands += report.guard_audit?.commands_count || 0;
       if (report.guard_audit && report.guard_audit.passed === false) allGuardsPassed = false;
+      if (report.status !== 'completed') allGuardsPassed = false;
       for (const fc of report.observed_evidence?.files_changed || []) {
         if (fc?.path) fileSet.set(fc.path, fc);
+      }
+      const entries = report.structured_output?.learnings || report.worker_ack?.learnings || [];
+      if (Array.isArray(entries) && entries.length) {
+        const result = appendLearnings(cwd, entries, { wave_id: jobId, role, timestamp_utc: new Date().toISOString(), commit_sha: null });
+        learningsAdded += result.added;
       }
     };
 
     try {
+      const currentFsm = runner.stateStore?.read().state || 'IDLE';
+      if (!['IDLE','CHECKPOINT','COMPLETED','HALTED_BUDGET','HALTED_ERROR'].includes(currentFsm)) {
+        runner.stateStore.write({ state:'IDLE', recovered_from:currentFsm, recovered_at:new Date().toISOString(), jobs:runner.stateStore.read().jobs || {} });
+        appendEvent({ phase:'recovery', message:`Recovered stale FSM state ${currentFsm}` });
+      }
+      if (runner.stateStore?.read().state === 'CHECKPOINT') setFsm('ORCHESTRATOR_PLAN', { reason:'next_wave' });
+      else setFsm('ORCHESTRATOR_PLAN', { reason:'plan_ready' });
+      setFsm('WORKERS_RUNNING', { reason:'workers_started' });
       appendEvent({ phase: 'workers_round_0', message: `Starting ${normalizedTasks.length} parallel workers` });
-      let currentBatch = await runner.runBatch(
-        { ...params, tasks: normalizedTasks, session_mode: 'auto', parent_job_id: jobId },
-        onProgress
-      );
+      const sourceStatus=gitText(cwd,['status','--porcelain','--untracked-files=all']).split(/\r?\n/).filter((line)=>line && !line.slice(3).replaceAll('\\','/').startsWith('.neon/'));
+      if(sourceStatus.length)throw new Error('Worktree isolation requires a clean starting tree; preserve or commit existing changes before launching this wave.');
+      integrationWorktree=createIntegrationWorktree(cwd,worktreesDir,jobId);
+      integrationCwd=integrationWorktree.path;
+      let isolated=await runIsolatedBatch(runner,integrationCwd,worktreesDir,jobId,normalizedTasks,{...params,session_mode:'fresh',parent_job_id:jobId},onProgress);
+      let currentBatch=isolated.batch;
       for (const r of currentBatch.results) recordReport(r.report);
+
+      setFsm('INTEGRATING', { reason:'workers_finished' });
+      setFsm('TESTING', { reason:'integration_scope_audit_complete' });
 
       for (let round = 0; round <= maxLoops; round++) {
         if (pipelineJob.cancelled) {
@@ -215,11 +206,12 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
         const testerReport = await runner.runTask(
           {
             mode: 'exec',
-            cwd,
+            cwd: integrationCwd,
             lane: testerLane,
             task: testerPrompt,
             allowed_paths: testerAllowedPaths,
             forbidden_paths: testerForbiddenPaths,
+            readonly_paths: Array.isArray(tester.readonly_paths)?tester.readonly_paths:[],
             output_schema_path: runner.testerOutputSchemaPath,
             use_silent_worker_prompt: false,
             model: tester.model || params.model,
@@ -228,14 +220,20 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
             sandbox: tester.sandbox || (process.env.NEON_BROWSEROS_MCP_URL ? 'danger-full-access' : 'workspace-write'),
             timeout_sec: tester.timeout_sec || params.timeout_sec,
             max_commands: tester.max_commands || params.max_commands,
-            session_mode: 'auto',
+            session_mode: 'fresh',
+            fresh_session: true,
+            secret_profile: 'tester',
             strict_guard: true,
             parent_job_id: jobId,
             async: false,
           },
           onProgress
         );
-        recordReport(testerReport);
+        if(testerReport.guard_audit?.passed!==false){
+          const qaCommit=commitOwnedChanges(integrationCwd,testerAllowedPaths,tester.readonly_paths||[],`Neon ${jobId} QA round ${round+1}`);
+          if(!qaCommit.passed){testerReport.status='guard_blocked';testerReport.guard_audit={...testerReport.guard_audit,passed:false,ownership_rejected_paths:qaCommit.ownership?.rejected_paths||[]};}
+        }
+        recordReport(testerReport, 'tester');
         if (testerReport.thread_id) pipelineJob.threadId = testerReport.thread_id;
 
         const verdictPayload =
@@ -280,23 +278,40 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
         }
         if (followUpTasks.length === 0 || pipelineJob.cancelled) break;
 
+        setFsm('FIXING', { reason:'tester_requested_bounded_fix' });
+
         appendEvent({
           phase: `workers_followup_${round + 1}`,
           message: `Resuming ${followUpTasks.length} worker lane(s): ${followUpTasks.map((t) => t.lane).join(', ')}`,
         });
-        currentBatch = await runner.runBatch(
-          { ...params, tasks: followUpTasks, session_mode: 'auto', parent_job_id: jobId },
-          onProgress
-        );
+        setFsm('WORKERS_RUNNING',{reason:'bounded_fix_workers_started'});
+        isolated=await runIsolatedBatch(runner,integrationCwd,worktreesDir,`${jobId}-fix-${round+1}`,followUpTasks,{...params,session_mode:'fresh',parent_job_id:jobId},onProgress);
+        currentBatch=isolated.batch;
         for (const r of currentBatch.results) recordReport(r.report);
+        setFsm('INTEGRATING', { reason:'fix_workers_finished' });
+        setFsm('TESTING', { reason:'fix_round_finished' });
       }
 
       pipelineJob.done = true;
       pipelineJob.finishedAt = Date.now();
       pipelineJob.finalFilesChanged = [...fileSet.values()];
+      const docAudit = learningsAdded >= 3 || finalVerdict.status === 'VETO'
+        ? auditAiDocs(cwd, { maxBytes: Number(process.env.NEON_DOC_MAX_BYTES) || 4000, indexMaxBytes: Number(process.env.NEON_DOC_INDEX_MAX_BYTES) || 1500 })
+        : { ok: true, errors: [], files: 0 };
+      const docCurationRequired = learningsAdded >= 3 || !docAudit.ok || finalVerdict.status === 'VETO';
+      if (docCurationRequired) setFsm('DOC_CURATION', { reason:'documentation_guard_triggered' });
+      setFsm('CHECKPOINT', { reason:finalVerdict.status.toLowerCase(), commands_count:totalCommands });
+      if (runner.stateStore) runner.stateStore.write({ ...runner.stateStore.read(), wave_completed_at:new Date().toISOString(), wave_id:jobId });
+      if (docCurationRequired) appendEvent({ phase:'DOC_CURATION', message:`Documentation curation required (${learningsAdded} new learning(s), ${docAudit.errors.length} audit finding(s))` });
       const completeOk = !pipelineJob.cancelled && finalVerdict.status === 'COMPLETE' && allGuardsPassed;
-      pipelineJob.status = pipelineJob.cancelled ? 'cancelled' : completeOk ? 'completed' : 'failed';
-      pipelineJob.exitCode = completeOk ? 0 : 1;
+      let integrationResult=null;
+      if(completeOk&&integrationWorktree){
+        integrationResult=finalizeIntegration(cwd,integrationWorktree.branch);
+        if(!integrationResult.passed){pipelineJob.errors.push(`Integration merge failed: ${integrationResult.error}`);pipelineJob.status='failed';setFsm('HALTED_ERROR',{reason:'integration_merge_failed'});}
+        else {removeWorktree(cwd,integrationWorktree);}
+      }
+      pipelineJob.status = pipelineJob.cancelled ? 'cancelled' : completeOk && integrationResult?.passed !== false ? 'completed' : 'failed';
+      pipelineJob.exitCode = pipelineJob.status === 'completed' ? 0 : 1;
 
       const report = {
         job_id: jobId,
@@ -318,11 +333,11 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
         observed_evidence: {
           files_changed: pipelineJob.finalFilesChanged,
           commands_executed: [],
-          failed_commands_count: completeOk ? 0 : 1,
+          failed_commands_count: pipelineJob.status === 'completed' ? 0 : 1,
         },
         worker_ack: {
-          ok: completeOk,
-          err: completeOk ? '' : `[${finalVerdict.status}] ${finalVerdict.summary}`,
+          ok: pipelineJob.status === 'completed',
+          err: pipelineJob.status === 'completed' ? '' : `[${finalVerdict.status}] ${finalVerdict.summary}${integrationResult?.error?`; ${integrationResult.error}`:''}`,
         },
         cache_metrics: {
           lane: 'wave-pipeline',
@@ -336,8 +351,15 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
           tester_summary: finalVerdict.summary,
           missing: finalVerdict.missing,
           round_history: roundHistory,
+          evidence: finalVerdict.evidence,
+          learnings_added: learningsAdded,
+          doc_curation_required: docCurationRequired,
+          doc_audit: docAudit,
+          integration_branch: integrationWorktree?.branch||null,
+          integration_worktree: integrationResult?.passed?null:integrationWorktree?.path||null,
         },
         errors: pipelineJob.errors,
+        ...(integrationWorktree?{integration_branch:integrationWorktree.branch,integration_worktree:integrationWorktree.path}:{}),
         log_path: logPath,
       };
       fs.writeFileSync(metaPath, JSON.stringify(report, null, 2), 'utf8');
@@ -346,6 +368,7 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
       pipelineJob.waiters = [];
       return report;
     } catch (err) {
+      try { setFsm('HALTED_ERROR', { reason:err?.message || String(err) }); } catch {}
       pipelineJob.done = true;
       pipelineJob.finishedAt = Date.now();
       pipelineJob.status = 'failed';
@@ -362,6 +385,7 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
         worker_ack: { ok: false, err: pipelineJob.errors.join('; ') },
         cache_metrics: { lane: 'wave-pipeline' },
         errors: pipelineJob.errors,
+        ...(integrationWorktree?{integration_branch:integrationWorktree.branch,integration_worktree:integrationWorktree.path}:{}),
         log_path: logPath,
       };
       fs.writeFileSync(metaPath, JSON.stringify(report, null, 2), 'utf8');

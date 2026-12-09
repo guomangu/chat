@@ -8,21 +8,22 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_CONFIG, loadPortableDotEnv } from '../plugins/codex-executor/server/codex-runner.mjs';
+import { writeRuntimeConfig } from '../plugins/codex-executor/server/config-runtime.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const PORTABLE_ROOT = path.resolve(path.dirname(fs.realpathSync(__filename)), '..');
 loadPortableDotEnv(path.join(PORTABLE_ROOT, '.env'));
+const RUNTIME_CONFIG = writeRuntimeConfig(PORTABLE_ROOT, process.env);
 
 const JOBS_DIR = path.join(PORTABLE_ROOT, 'plugins', 'codex-executor', 'data', 'jobs');
-const TERMINAL_STATUSES = new Set(['completed', 'failed', 'timed_out', 'guard_blocked', 'cancelled', 'interrupted']);
+const TERMINAL_STATUSES = new Set(['completed', 'failed', 'failed_loop_detected', 'failed_no_progress', 'timed_out', 'guard_blocked', 'cancelled', 'interrupted']);
 
 function parseArgs(argv) {
   let jobsArg = '';
   let maxWaitSec = Math.max(
-    10,
-    Number(process.env.NEON_CHECK_INTERVAL_SEC) ||
+    1,
       Number(process.env.NEON_WORKER_TIMEOUT_SEC) ||
-      (Number(process.env.NEON_CHECK_INTERVAL_MINUTES) || DEFAULT_CONFIG.supervision.check_interval_minutes) * 60
+      (Number(RUNTIME_CONFIG.NEON_ORCHESTRATOR_INTERVAL_MIN) || DEFAULT_CONFIG.supervision.check_interval_minutes) * 60
   );
   let quiet = false;
   let anyMode = false;
@@ -101,11 +102,24 @@ function inspectAll(jobIds) {
 
 const { jobs, maxWaitSec, quiet, anyMode } = parseArgs(process.argv.slice(2));
 const startedAt = Date.now();
+const statePath = path.join(PORTABLE_ROOT, '.neon', 'state.json');
+function readSessionState() { try { return JSON.parse(fs.readFileSync(statePath, 'utf8')); } catch { return {}; } }
+function sessionBudgetRemainingSec() {
+  const state = readSessionState();
+  const sessionStartedAt = Date.parse(state.session_started_at || new Date().toISOString());
+  return Math.max(0, Math.floor(Number(RUNTIME_CONFIG.NEON_DEV_HOURS) * 3600 - (Date.now() - sessionStartedAt) / 1000));
+}
+const sessionState = readSessionState();
+if (!sessionState.session_started_at) {
+  fs.mkdirSync(path.dirname(statePath), { recursive: true });
+  fs.writeFileSync(statePath, JSON.stringify({ ...sessionState, session_started_at: new Date().toISOString(), last_orchestrator_run_at: new Date().toISOString(), next_orchestrator_due_at: new Date(Date.now() + Number(RUNTIME_CONFIG.NEON_ORCHESTRATOR_INTERVAL_MIN) * 60_000).toISOString() }, null, 2) + '\n', { mode: 0o600 });
+}
+const effectiveWaitSec = Math.min(maxWaitSec, Number(RUNTIME_CONFIG.NEON_ORCHESTRATOR_INTERVAL_MIN) * 60, sessionBudgetRemainingSec());
 const initiallyRunning = new Set(inspectAll(jobs).running.map((r) => r.id));
 
 if (jobs.length === 0) {
   console.log(JSON.stringify({ all_done: true, reason: 'no_jobs_specified_or_active', elapsed_sec: 0, jobs: [] }, null, 2));
-  process.exit(0);
+  process.exitCode = reason === 'orchestrator_tick_due' ? 10 : 0;
 }
 
 let finished = false;
@@ -125,15 +139,18 @@ function finish(reason) {
   const { results, done, running } = inspectAll(jobs);
   const payload = {
     all_done: running.length === 0,
-    reason,
+    reason: reason === 'max_wait_reached' ? 'orchestrator_tick_due' : reason,
+    status: reason === 'max_wait_reached' ? 'orchestrator_tick_due' : (running.length ? 'running' : 'completed'),
     elapsed_sec: Math.round((Date.now() - startedAt) / 1000),
     done_count: done.length,
     running_count: running.length,
     running_jobs: running.map((r) => r.id),
+    active_jobs: running.map((r) => ({ job_id: r.id, last_git_diff_at: r.meta?.last_git_diff_at || (() => { try { return fs.statSync(path.join(JOBS_DIR, `${r.id}.jsonl`)).mtime.toISOString(); } catch { return null; } })() })),
+    budget_remaining_sec: sessionBudgetRemainingSec(),
     jobs: results.map((r) => summarizeMeta(r.id, r.meta)),
   };
-  if (!quiet) console.log(JSON.stringify(payload, null, 2));
-  process.exit(0);
+  if (!quiet || reason === 'max_wait_reached') console.log(JSON.stringify(payload, null, 2));
+  process.exitCode = reason === 'max_wait_reached' ? 10 : 0;
 }
 
 function checkNow() {
@@ -152,4 +169,4 @@ try {
 } catch {}
 
 pollTimer = setInterval(checkNow, 1000);
-deadlineTimer = setTimeout(() => finish('max_wait_reached'), maxWaitSec * 1000);
+deadlineTimer = setTimeout(() => finish('max_wait_reached'), effectiveWaitSec * 1000);

@@ -1,0 +1,11 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { writeRuntimeConfig } from '../plugins/codex-executor/server/config-runtime.mjs';
+const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..'); const cfg=writeRuntimeConfig(root,process.env);
+const stateFile=path.join(root,'.neon','state.json'); let state={};try{state=JSON.parse(fs.readFileSync(stateFile,'utf8'));}catch{}
+const started=Date.parse(state.session_started_at||new Date().toISOString());const elapsed=Math.max(0,Math.floor((Date.now()-started)/60000));const budget=Math.round(cfg.NEON_DEV_HOURS*60); const jobsDir=path.join(root,'plugins','codex-executor','data','jobs');
+const jobs=[];try{for(const f of fs.readdirSync(jobsDir).filter(x=>x.endsWith('.meta.json'))){try{jobs.push(JSON.parse(fs.readFileSync(path.join(jobsDir,f),'utf8')))}catch{}}}catch{}
+const active=jobs.filter(j=>j.status==='running');const alert=jobs.filter(j=>/failed_loop_detected|failed_no_progress/.test(j.status||'')).length;const last=Date.parse(state.last_orchestrator_run_at||state.session_started_at||0);const docs=state.doc_gardener_status||'not_checked';
+console.log(`FSM: ${state.state||'IDLE'}`);console.log(`Session: ${elapsed}/${budget} min (${Math.max(0,budget-elapsed)} min restantes)`);console.log(`Dernier tick orchestrateur: ${last?Math.max(0,Math.floor((Date.now()-last)/60000)):'n/a'} min`);console.log(`Workers actifs: ${active.length}`);console.log(`Jobs actifs: ${active.map(j=>j.job_id).slice(0,3).join(', ')||'aucun'}`);console.log(`Alertes loop-guard: ${alert}`);console.log(`Doc-gardener: ${docs}`);console.log(`Tokens estimés: ${jobs.reduce((n,j)=>n+Number(j.usage?.total_tokens||0),0)}`);console.log(`Prochain tick: ${state.next_orchestrator_due_at||'non planifié'}`);

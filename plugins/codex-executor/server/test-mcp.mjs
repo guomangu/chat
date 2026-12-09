@@ -14,6 +14,7 @@ import {
   resolvePortablePaths,
 } from './codex-runner.mjs';
 import { parseTesterVerdict } from './wave-pipeline.mjs';
+import { runRuntimeTests, runCadenceTest } from './test-runtime.mjs';
 
 const UNIT_ONLY = process.argv.includes('--unit');
 const FORCE_LIVE = process.argv.includes('--live');
@@ -26,6 +27,7 @@ const tempDataDir = path.join(tempSymlinkBase, 'linked-data');
 fs.symlinkSync(tempRealDataDir, tempDataDir);
 const tempWorkDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-exec-work-'));
 const tempNonGitDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-exec-nongit-'));
+const tempIsolationRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-exec-isolation-'));
 
 execFileSync('git', ['init'], { cwd: tempWorkDir, stdio: 'ignore' });
 execFileSync('git', ['config', 'user.email', 'test@local'], { cwd: tempWorkDir, stdio: 'ignore' });
@@ -69,9 +71,9 @@ const portable = resolvePortablePaths();
 assert.ok(portable.pluginRoot.endsWith('codex-executor'));
 assert.equal(DEFAULT_CONFIG.model, process.env.CODEX_DEFAULT_MODEL || 'gpt-6-luna');
 assert.equal(DEFAULT_CONFIG.reasoning_effort, process.env.CODEX_DEFAULT_REASONING_EFFORT || 'medium');
-assert.equal(DEFAULT_CONFIG.max_commands, Number(process.env.CODEX_DEFAULT_MAX_COMMANDS) || 250);
-assert.equal(DEFAULT_CONFIG.auto_rotate_tokens, Number(process.env.CODEX_AUTO_ROTATE_TOKENS) || 185000);
-assert.equal(DEFAULT_CONFIG.lane_idle_minutes, Number(process.env.CODEX_LANE_IDLE_MINUTES) || 90);
+assert.equal(DEFAULT_CONFIG.max_commands, Math.min(120, Math.max(5, Number(process.env.CODEX_DEFAULT_MAX_COMMANDS) || 100)));
+assert.equal(DEFAULT_CONFIG.auto_rotate_tokens, Math.min(185000, Math.max(32000, Number(process.env.CODEX_AUTO_ROTATE_TOKENS) || 70000)));
+assert.equal(DEFAULT_CONFIG.lane_idle_minutes, Math.min(240, Math.max(5, Number(process.env.CODEX_LANE_IDLE_MINUTES) || 45)));
 
 // Unit tests: transient lock/temp file filter
 assert.equal(isTransientTempPath('~$presentation.pptx'), true);
@@ -79,6 +81,7 @@ assert.equal(isTransientTempPath('dir/.~lock.file.docx#'), true);
 assert.equal(isTransientTempPath('05_code/ST_418c_000000.tmp'), true);
 assert.equal(isTransientTempPath('src/__pycache__/mod.cpython-312.pyc'), true);
 assert.equal(isTransientTempPath('.DS_Store'), true);
+assert.equal(isTransientTempPath('.neon/logs/job/1.log'), true);
 assert.equal(isTransientTempPath('src/a.js'), false);
 assert.equal(isTransientTempPath('_build/renders/slide_01.png'), false);
 
@@ -89,13 +92,15 @@ assert.equal(pathMatchesAny('SECRET.env', ['src/'], tempWorkDir), false);
 assert.equal(patternsOverlap('src/', 'src/a.js', tempWorkDir), true);
 assert.equal(patternsOverlap('src/a.js', 'src/b.js', tempWorkDir), false);
 console.log('PASS 0: Unit tests for guardrails, shutdown precision, transient filters, and scope matching');
+await runRuntimeTests({tempRealDataDir,tempNonGitDir,tempWorkDir,tempIsolationRepo});
+
 
 // Unit tests: tester-output-schema.json & parseTesterVerdict
 const testerSchema = JSON.parse(
   fs.readFileSync(path.join(portable.pluginRoot, 'prompts', 'tester-output-schema.json'), 'utf8')
 );
 assert.equal(testerSchema.additionalProperties, false);
-assert.deepEqual(testerSchema.required, ['status', 'missing', 'summary']);
+assert.deepEqual(testerSchema.required, ['status', 'missing', 'summary', 'evidence', 'learnings']);
 assert.deepEqual(testerSchema.properties.status.enum, ['COMPLETE', 'INCOMPLETE', 'VETO']);
 assert.deepEqual(
   parseTesterVerdict(
@@ -106,6 +111,7 @@ assert.deepEqual(
         { lane: 'unknown-lane', directive: 'Must be filtered out' },
       ],
       summary: 'Missing backend route',
+      evidence: [], learnings: [],
     }),
     ['backend', 'frontend']
   ),
@@ -113,14 +119,19 @@ assert.deepEqual(
     status: 'INCOMPLETE',
     missing: [{ lane: 'backend', directive: 'Add /healthz endpoint' }],
     summary: 'Missing backend route',
+    evidence: [], learnings: [],
   }
 );
 assert.equal(
-  parseTesterVerdict({ status: 'COMPLETE', missing: [], summary: 'All green' }, ['backend']).status,
+  parseTesterVerdict({ status: 'COMPLETE', missing: [], summary: 'All green', evidence:[{criterion:'tests',command_executed:'npm test',exit_code:0,evidence_excerpt:'passed',verdict:'PASS'}],learnings:[] }, ['backend']).status,
   'COMPLETE'
 );
+assert.equal(parseTesterVerdict({status:'COMPLETE',missing:[],summary:'No evidence',evidence:[],learnings:[]},['backend']).status,'VETO');
 assert.equal(parseTesterVerdict('not-json', ['backend']).status, 'VETO');
 console.log('PASS 0b: Unit tests for tester-output-schema & parseTesterVerdict');
+
+await runCadenceTest(path.resolve(portable.pluginRoot,'../..'));
+
 
 const child = spawn(process.execPath, [serverPath, `--data-dir=${tempDataDir}`], {
   stdio: ['pipe', 'pipe', 'pipe'],
@@ -424,6 +435,7 @@ async function main() {
     fs.rmSync(tempSymlinkBase, { recursive: true, force: true });
     fs.rmSync(tempWorkDir, { recursive: true, force: true });
     fs.rmSync(tempNonGitDir, { recursive: true, force: true });
+    fs.rmSync(tempIsolationRepo, { recursive: true, force: true });
   }
 }
 

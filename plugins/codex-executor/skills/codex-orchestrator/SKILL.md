@@ -1,28 +1,17 @@
 ---
 name: codex-orchestrator
-version: 2.0.0
-description: Utiliser le serveur MCP Codex pour exécuter des travaux délimités et les vérifier avec gpt-6-luna medium.
+version: 3.0.0
+description: Coordinate bounded Neon work waves with deterministic runtime guardrails and evidence-based QA.
 ---
 
-# Utiliser Codex Worker
+# Neon orchestration
 
-L’architecte-concepteur garde la conversation utilisateur, le contexte global et les décisions. Il conçoit les intégrations à venir et maintient la cohérence entre fonctionnalités. Le testeur-coordinateur transforme ses méga-vagues en grands objectifs worker puis ferme la boucle de réalisation et d’audit. Les workers réalisent les objectifs et rendent compte uniquement au testeur. Tous utilisent `gpt-6-luna` avec effort `medium` par défaut.
+Read `neon-status`, `.neon/runtime-config.json`, the latest checkpoint and the project's instructions before planning. For project memory, start at `docs/ai/INDEX.md` and read only notes relevant to the assigned paths.
 
-## Avant une délégation
+Plan measurable tasks with disjoint `allowed_paths`, explicit read-only shared paths, exact verification commands and acceptance criteria. Use a fresh worker and tester context for each wave. Do not invent work to meet a duration target; continue as soon as a healthy wave finishes.
 
-- Confirmer le dépôt et son état de travail.
-- Lire les consignes et commandes de validation du projet.
-- Fournir un objectif complet, des critères observables et des limites de fichiers.
-- N’utiliser `codex_wave_pipeline` que lorsque le travail s’y prête et que la délégation est autorisée.
-- Éviter les voies d’écriture qui se chevauchent.
-- Après la planification, le mode multi-agent est systématique en développement : trois workers par défaut (quatre seulement si configuré et disponible), avec objectifs complets visant une boucle workers↔testeur d’au moins trente minutes (`NEON_MEGAWAVE_MIN_MINUTES=30`). Ne pas créer de durée artificielle; consolider les rapports ordinaires après la boucle et escalader immédiatement les blocages critiques/VETO.
+The runtime enforces the orchestrator tick, worker timeout, command budget, loop guard, output redaction and QA fix limit. On `orchestrator_tick_due`, resume orchestration. On loop/no-progress/crash, change the approach or escalate; never repeat the same work order unchanged.
 
-## Après une délégation
+Require evidence for every QA PASS: command, exit code zero and a short real output excerpt. Allow at most two correction rounds. Workers/testers return structured verified `learnings`; only the orchestrator curates Markdown memory and runs `neon-doc-lint`.
 
-Lire le statut du pipeline, le verdict du testeur, les changements Git et les résultats de commandes. Un résultat `COMPLETE` ne remplace pas l’inspection des preuves. En cas de `INCOMPLETE`, traiter les directives manquantes avant de conclure. En cas de `VETO`, reprendre les décisions d’architecture avec l’utilisateur ou l’orchestrateur.
-
-Le testeur peut réparer des défauts locaux dans les limites accordées et relancer les validations correspondantes. Il ne doit pas inventer de scripts de test, de navigateur ou de critères absents du projet.
-
-## Sécurité
-
-Choisir une sandbox adaptée à l’objectif. Protéger les secrets, limiter les chemins d’écriture et ne pas publier ou déployer sans demande explicite.
+Load additional references only when needed: `docs/ARCHITECTURE_RUNTIME.md`, `docs/CONFIG_SPEC.md`, `docs/CONTRACTS.md`, `docs/RUNBOOK_INCIDENTS.md`, `docs/BENCHMARKS_AND_TESTS.md`.

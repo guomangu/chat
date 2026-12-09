@@ -1,0 +1,11 @@
+#!/usr/bin/env node
+import path from 'node:path';
+import { auditAiDocs } from '../plugins/codex-executor/server/doc-gardener.mjs';
+import { readRuntimeConfig, writeRuntimeConfig } from '../plugins/codex-executor/server/config-runtime.mjs';
+import { fileURLToPath } from 'node:url';
+const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
+writeRuntimeConfig(root,process.env); const config=readRuntimeConfig(root);
+const target=path.resolve(process.argv.slice(2).find((x)=>!x.startsWith('-'))||process.cwd());
+const result=auditAiDocs(target,{maxBytes:config.NEON_DOC_MAX_BYTES,indexMaxBytes:config.NEON_DOC_INDEX_MAX_BYTES});
+console.log(JSON.stringify({target,...result},null,2));
+if(!result.ok)process.exitCode=1;

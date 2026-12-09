@@ -6,3 +6,4 @@ runtime/node_modules/
 plugins/codex-executor/data/
 /workspace/*
 !/workspace/.gitkeep
+/.neon/

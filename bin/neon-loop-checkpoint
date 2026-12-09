@@ -9,11 +9,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_CONFIG, loadPortableDotEnv } from '../plugins/codex-executor/server/codex-runner.mjs';
+import { writeRuntimeConfig } from '../plugins/codex-executor/server/config-runtime.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const PORTABLE_ROOT = path.resolve(path.dirname(fs.realpathSync(__filename)), '..');
 const ENV_FILE = path.join(PORTABLE_ROOT, '.env');
 loadPortableDotEnv(ENV_FILE);
+const RUNTIME_CONFIG = writeRuntimeConfig(PORTABLE_ROOT, process.env);
 
 const DATA_DIR = path.join(PORTABLE_ROOT, 'plugins', 'codex-executor', 'data');
 const LOOPS_DIR = path.join(DATA_DIR, 'loops');
@@ -37,14 +39,14 @@ try {
   targetDir = fs.realpathSync(rawTargetDir);
 } catch {}
 
-const devHours = Math.max(0.25, Number(process.env.NEON_DEV_HOURS) || DEFAULT_CONFIG.supervision.dev_hours);
+const devHours = Math.max(0.25, Number(RUNTIME_CONFIG.NEON_DEV_HOURS) || DEFAULT_CONFIG.supervision.dev_hours);
 const workerTimeoutSec = Math.min(
   3600,
-  Math.max(15, Number(process.env.NEON_WORKER_TIMEOUT_SEC) || DEFAULT_CONFIG.supervision.worker_timeout_sec)
+  Math.max(15, Number(RUNTIME_CONFIG.NEON_WORKER_TIMEOUT_SEC) || DEFAULT_CONFIG.supervision.worker_timeout_sec)
 );
 const checkIntervalMin = Math.max(
   1,
-  Number(process.env.NEON_CHECK_INTERVAL_MINUTES) || Math.ceil(workerTimeoutSec / 60)
+  Number(RUNTIME_CONFIG.NEON_ORCHESTRATOR_INTERVAL_MIN) || Math.ceil(workerTimeoutSec / 60)
 );
 const devMinutes = Math.max(1, Number(process.env.NEON_DEV_MINUTES) || Math.round(devHours * 60));
 const checkIntervalSec = Math.max(
@@ -56,6 +58,22 @@ const maxControlCycles = Math.max(
   Number(process.env.NEON_MAX_CONTROL_CYCLES) || Math.ceil(devMinutes / checkIntervalMin)
 );
 const enforceWaveCap = process.env.NEON_ENFORCE_WAVE_CAP === '1' || args.includes('--enforce-cycle-cap');
+const SESSION_STATE_FILE = path.join(PORTABLE_ROOT, '.neon', 'state.json');
+
+function updateSessionClock() {
+  fs.mkdirSync(path.dirname(SESSION_STATE_FILE), { recursive: true });
+  const state = readJsonSafe(SESSION_STATE_FILE) || {};
+  const now = Date.now(); state.session_started_at ||= new Date(now).toISOString();
+  if (tickMode) {
+    state.last_orchestrator_run_at = new Date(now).toISOString();
+    state.next_orchestrator_due_at = new Date(now + RUNTIME_CONFIG.NEON_ORCHESTRATOR_INTERVAL_MIN * 60_000).toISOString();
+  }
+  const elapsedMin = Math.max(0, Math.round((now - Date.parse(state.session_started_at)) / 60000 * 10) / 10);
+  state.elapsed_min = elapsedMin; state.budget_remaining_min = Math.max(0, devHours * 60 - elapsedMin);
+  const tmp = `${SESSION_STATE_FILE}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n', { mode: 0o600 }); fs.renameSync(tmp, SESSION_STATE_FILE);
+  return state;
+}
 
 function execGit(gitArgs) {
   try {
@@ -195,6 +213,7 @@ function loadRecentJobs(limit = 8) {
 }
 
 const isGit = execGit(['rev-parse', '--is-inside-work-tree']) === 'true';
+const sessionClock = updateSessionClock();
 const summary = {
   timestamp: new Date().toISOString(),
   target_dir: targetDir,
@@ -206,6 +225,10 @@ const summary = {
     check_interval_minutes: checkIntervalMin,
     check_interval_sec: checkIntervalSec,
     max_control_cycles: maxControlCycles,
+    orchestrator_interval_min: RUNTIME_CONFIG.NEON_ORCHESTRATOR_INTERVAL_MIN,
+    orchestrator_max_interval_min: RUNTIME_CONFIG.NEON_ORCHESTRATOR_MAX_INTERVAL_MIN,
+    next_orchestrator_due_at: sessionClock.next_orchestrator_due_at || null,
+    budget_remaining_min: sessionClock.budget_remaining_min,
   },
   loop: updateLoopState(targetDir),
   git: isGit

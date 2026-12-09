@@ -8,13 +8,13 @@ Base de développement portable et réutilisable pour les projets placés dans `
 - **Testeur-coordinateur (un ChatGPT Luna moyen)** : transforme chaque méga-vague de l’architecte en trois grands objectifs worker indépendants (quatre si la capacité est configurée et disponible), coordonne les workers, contrôle leur boucle fermée, audite ensemble les livrables et organise les reprises.
 - **Workers (trois par défaut; jusqu’à quatre selon la configuration)** : réalisent concrètement et intégralement leurs objectifs, dans des voies aux chemins disjoints, puis rendent compte au testeur.
 
-Les rôles sont distincts. La délégation multi-agent est systématique pendant toute phase de développement : l’architecte termine d’abord l’audit et la conception, puis donne au testeur une méga-vague cohérente estimée à au moins trente minutes de travail utile. Le testeur la découpe en trois grands objectifs aux chemins disjoints, ou quatre si la configuration et les slots le permettent, reçoit les résultats, audite l’intégration et pilote les reprises. Les workers rendent compte uniquement au testeur, jamais à l’architecte. `NEON_MEGAWAVE_MIN_MINUTES=30` fixe la durée minimale visée de la boucle fermée workers↔testeur et la cadence des rapports ordinaires consolidés à l’architecte; ne pas créer de travail artificiel pour respecter le délai. Un blocage critique de contrat/sécurité ou un VETO est signalé sans délai. L’installation ne lance pas de travaux en arrière-plan. Si `codex_wave_pipeline` n’est pas disponible, appliquer le même flux avec les outils multi-agent disponibles et confier l’audit final au testeur.
+Les rôles sont distincts. L’architecte termine l’audit et la conception, puis définit des tâches disjointes adaptées à la capacité et à l’autorisation disponibles. Le testeur vérifie les résultats et pilote au plus deux reprises. Les workers rendent compte au testeur. Une vague saine terminée tôt est validée sans attente artificielle. L’installation ne lance pas de travaux en arrière-plan.
 
 ## Conduite d’une session de six heures
 
-L’architecte utilise le budget de six heures de façon autonome. Il clôt d’abord la phase d’audit, planification et conception, avec les contrats et trois ou quatre voies d’écriture indépendantes prêts à être suivis. Pendant le développement, chaque méga-vague mobilise systématiquement le testeur et trois workers (quatre si la configuration et les slots le permettent). Après la boucle fermée et l’audit groupé, l’architecte relit le résultat, choisit la prochaine priorité utile et démarre la vague suivante sans demander une relance. Chaque worker reçoit un objectif complet et indépendant.
+L’architecte utilise le budget configuré de façon autonome. Chaque tâche précise ses chemins autorisés, ses critères mesurables et ses commandes de vérification. Après l’audit groupé, l’architecte choisit la priorité utile suivante. Chaque worker reçoit un objectif complet et indépendant.
 
-Le fichier `.env` local règle la durée effective de la session (`NEON_DEV_HOURS=6`) et la durée minimale visée des méga-vagues (`NEON_MEGAWAVE_MIN_MINUTES=30`). Le budget borne le temps de travail; aucune tâche artificielle ne doit être créée pour atteindre une durée cible.
+Le fichier `.env` local règle le budget de session (`NEON_DEV_HOURS=6`) et les limites opérationnelles. `neon-wait-jobs` et `neon-supervisor` imposent le tick d’orchestration; aucune tâche artificielle ne doit être créée pour atteindre une durée cible.
 
 La demande explicite de l’utilisateur reste prioritaire. Pour la suite, l’orchestrateur applique Pareto afin de sélectionner les améliorations au meilleur rapport valeur/coût, et peut étudier les fonctionnalités éprouvées dans les projets concurrents et sur GitHub. Il les adapte soigneusement à l’architecture et aux conventions du projet pour qu’elles s’intègrent naturellement. Voir [culture_et_protocole_copier_et_faire_mieux.md](./culture_et_protocole_copier_et_faire_mieux.md) pour les critères de recherche et d’intégration.
 
@@ -38,7 +38,7 @@ Vérification locale :
 neon-doctor --quick
 ```
 
-Pour le protocole de travail et le prompt de démarrage, lire [prompt_orchestrator.md](./prompt_orchestrator.md). Les variables sont documentées dans [.env.example](./.env.example).
+Pour le protocole de travail et le prompt de démarrage, lire [prompt_orchestrator.md](./prompt_orchestrator.md). La référence système est dans [docs/](./docs/); les variables sont documentées dans [.env.example](./.env.example).
 
 ## Projets dans `workspace/`
 
@@ -58,6 +58,9 @@ Les règles de développement propres à un projet restent dans ce projet et son
 - `neon-wait-jobs` : attend la fin d’un groupe de travaux.
 - `neon-prod-verify` : vérifie les critères de livraison disponibles pour un projet.
 - `neon-handoff` : prépare une passation et un prompt à reprendre dans une nouvelle conversation ChatGPT.
+- `neon-supervisor` / `neon-status` : suivent le tick déterministe et affichent l’état synthétique.
+- `neon-doc-lint` : audite les notes d’apprentissage d’un projet sans les modifier.
+- `neon-project-init` : crée les notes manquantes sous `docs/ai/`; seul l’orchestrateur consolide les fichiers Markdown.
 - `neon-codex` : lance Codex CLI avec le `CODEX_HOME` portable.
 
 ## Configuration centrale

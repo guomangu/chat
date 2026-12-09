@@ -1,0 +1,192 @@
+import { spawn, execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
+import * as C from './runner-config.mjs';
+import * as U from './runner-utils.mjs';
+import * as L from './runner-rollout.mjs';
+import { runWavePipelineImpl } from './wave-pipeline.mjs';
+import { LoopGuard, ZeroProgressWatchdog } from './loop-guard.mjs';
+import { archiveAndSummarize, terminateProcessGroup, redactSecrets } from './process-exec.mjs';
+import { StateStore } from './state-store.mjs';
+
+const { "+', '.join(config_names)+" } = C;
+const { "+', '.join(util_names)+" } = U;
+const { "+', '.join(rollout_names)+" } = L;
+
+export class RunnerTools extends RunnerRuntime {
+  _buildArgs({
+    invokeMode,
+    threadId,
+    cwd,
+    model,
+    reasoningEffort,
+    sandbox,
+    writableDirs,
+    images,
+    lastMessagePath,
+    useSilentWorkerPrompt,
+    enforceStructuredOutput,
+    outputSchemaPath,
+    leanMode,
+    serviceTier,
+  }) {
+    const args = invokeMode === 'resume' ? ['exec', 'resume'] : ['exec'];
+
+    // Keep ALL model/sandbox/feature/instruction flags 100% IDENTICAL between exec & exec resume
+    args.push('-m', model);
+    args.push('-c', `model_reasoning_effort="${reasoningEffort}"`);
+    args.push('-c', 'model_reasoning_summary="none"');
+    args.push('-c', 'hide_agent_reasoning=true');
+    args.push('-c', 'suppress_unstable_features_warning=true');
+    args.push('-c', 'notify=[]');
+    args.push('-c', `approval_policy="${DEFAULT_APPROVAL_POLICY}"`);
+    args.push('-c', `sandbox_mode="${sandbox}"`);
+
+    if (serviceTier) {
+      args.push('-c', `service_tier="${serviceTier}"`);
+    }
+
+    if (leanMode) {
+      for (const srv of this._getConfiguredMcpServers()) {
+        if (srv === 'browseros-neo' && sandbox === 'danger-full-access') continue;
+        args.push('-c', `mcp_servers.${srv}.enabled=false`);
+      }
+      for (const feat of DISABLED_BLOAT_FEATURES) {
+        args.push('--disable', feat);
+      }
+      for (const feat of ENABLED_LEAN_FEATURES) {
+        args.push('--enable', feat);
+      }
+    }
+
+    if (useSilentWorkerPrompt && fs.existsSync(this.workerInstructionsPath)) {
+      args.push('-c', `model_instructions_file="${toTomlPath(this.workerInstructionsPath)}"`);
+    }
+
+    if (invokeMode === 'exec') {
+      args.push('-C', cwd);
+      for (const dir of writableDirs || []) {
+        if (dir) args.push('--add-dir', path.resolve(dir));
+      }
+    }
+
+    args.push('--skip-git-repo-check');
+    args.push('--json');
+    args.push('-o', lastMessagePath);
+
+    const effectiveSchemaPath = outputSchemaPath || this.outputSchemaPath;
+    if (enforceStructuredOutput && fs.existsSync(effectiveSchemaPath)) {
+      args.push('--output-schema', effectiveSchemaPath);
+    }
+
+    for (const img of images || []) {
+      if (img) args.push('-i', path.resolve(img));
+    }
+
+    if (invokeMode === 'resume') {
+      args.push(threadId);
+    }
+    args.push('-');
+    return args;
+  }
+
+  _wrapPrompt(task, { invokeMode, enforceStructuredOutput, allowedPaths, forbiddenPaths, readonlyPaths }) {
+    const lines = [invokeMode === 'resume' ? '[NEXT]' : '[WORK]'];
+    if (allowedPaths?.length) {
+      lines.push(`ALLOWED_PATHS (STRICT WHITELIST — TOUCH NOTHING ELSE): ${allowedPaths.join(', ')}`);
+    }
+    if (forbiddenPaths?.length) {
+      lines.push(`FORBIDDEN_PATHS (DO NOT TOUCH): ${forbiddenPaths.join(', ')}`);
+    }
+    if (readonlyPaths?.length) lines.push(`READONLY_PATHS (NO WRITES): ${readonlyPaths.join(', ')}`);
+    lines.push(String(task).trim());
+    lines.push(
+      enforceStructuredOutput
+        ? 'Execute directly without commentary. Obey path boundaries strictly. Final output: schema JSON only.'
+        : 'Execute directly without commentary. Obey path boundaries strictly. Output ONLY OK or ERR:<reason>.'
+    );
+    return lines.join('\n') + '\n';
+  }
+
+  normalizeAndValidateBatch(params) {
+    const tasks = params?.tasks;
+    if (!Array.isArray(tasks) || tasks.length === 0) {
+      throw new Error('tasks must be a non-empty array.');
+    }
+    if (tasks.length > 6) {
+      throw new Error('Batch size capped at 6 tasks per call to protect workspace stability.');
+    }
+
+    const defaultCwd = params.cwd ? path.resolve(params.cwd) : null;
+    const normalized = tasks.map((t, idx) => {
+      const cwd = path.resolve(t.cwd || defaultCwd || process.cwd());
+      const allowedPaths = Array.isArray(t.allowed_paths) ? t.allowed_paths.filter(Boolean) : [];
+      const forbiddenPaths = Array.isArray(t.forbidden_paths)
+        ? t.forbidden_paths.filter(Boolean)
+        : [];
+      const readonlyPaths = Array.isArray(t.readonly_paths) ? t.readonly_paths.filter(Boolean) : [];
+      return {
+        id: String(t.id || `task_${idx + 1}`),
+        lane: String(t.lane || `batch-${idx + 1}`),
+        cwd,
+        cwdKey: normalizeCwdKey(cwd),
+        task: t.task,
+        allowed_paths: allowedPaths,
+        forbidden_paths: forbiddenPaths,
+        readonly_paths: readonlyPaths,
+        profile: t.profile || params.profile,
+        reasoning_effort: t.reasoning_effort || params.reasoning_effort,
+        model: t.model || params.model,
+        sandbox: t.sandbox || params.sandbox || DEFAULT_SANDBOX,
+        timeout_sec: t.timeout_sec || params.timeout_sec || DEFAULT_WORKER_TIMEOUT_SEC,
+        strict_guard: t.strict_guard ?? params.strict_guard ?? true,
+        allow_destructive: t.allow_destructive ?? params.allow_destructive ?? false,
+        auto_revert_violations: t.auto_revert_violations ?? params.auto_revert_violations,
+        max_commands: t.max_commands || params.max_commands,
+        max_files_changed: t.max_files_changed || params.max_files_changed,
+        session_mode: t.session_mode || params.session_mode || 'auto',
+        service_tier: t.service_tier || params.service_tier,
+      };
+    });
+
+    // Enforce disjoint lane names & disjoint allowed_paths for tasks sharing the same cwd
+    for (let i = 0; i < normalized.length; i++) {
+      for (let j = i + 1; j < normalized.length; j++) {
+        const a = normalized[i];
+        const b = normalized[j];
+        if (a.cwdKey !== b.cwdKey) continue;
+        if (a.lane === b.lane) {
+          throw new Error(
+            `Batch conflict: tasks "${a.id}" and "${b.id}" share cwd and lane "${a.lane}". Assign distinct lane names.`
+          );
+        }
+        if (a.sandbox !== 'read-only' && b.sandbox !== 'read-only') {
+          if (a.allowed_paths.length === 0 || b.allowed_paths.length === 0) {
+            throw new Error(
+              `Batch safety block: parallel write tasks "${a.id}" and "${b.id}" in the same cwd MUST each declare disjoint allowed_paths.`
+            );
+          }
+          for (const pa of a.allowed_paths) {
+            for (const pb of b.allowed_paths) {
+              if (patternsOverlap(pa, pb, a.cwd)) {
+                throw new Error(
+                  `Batch scope overlap between "${a.id}" (${pa}) and "${b.id}" (${pb}). Parallel write lanes must have strictly disjoint allowed_paths.`
+                );
+              }
+            }
+          }
+        }
+      }
+    }
+
+    return normalized;
+  }
+
+  async runWavePipeline(params, onProgress) {
+    return runWavePipelineImpl(this, params, onProgress);
+  }
+}

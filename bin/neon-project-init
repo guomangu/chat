@@ -81,4 +81,31 @@ EOF_AUDIT
   echo "[neon-project-init] Fichier de références créé"
 fi
 
+# Initialize only missing framework-managed learning files. Workers submit structured
+# entries to .inbox; only the orchestrator curates the Markdown files.
+AI_DOCS="$TARGET_DIR/docs/ai"
+mkdir -p "$AI_DOCS/domains" "$AI_DOCS/.inbox"
+if [ ! -f "$AI_DOCS/INDEX.md" ]; then
+  cat > "$AI_DOCS/INDEX.md" <<'EOF_INDEX'
+# Project AI notes
+
+| File | Scope | Verified | Summary |
+| --- | --- | --- | --- |
+| `ARCHITECTURE_MAP.md` | `**` | pending | Stack and verified commands |
+| `PITFALLS_AND_FIXES.md` | `**` | pending | Reproducible failures and fixes |
+| `BEST_PRACTICES.md` | `**` | pending | Verified project conventions |
+EOF_INDEX
+fi
+for f in ARCHITECTURE_MAP PITFALLS_AND_FIXES BEST_PRACTICES; do
+  if [ ! -f "$AI_DOCS/$f.md" ]; then
+    case "$f" in
+      ARCHITECTURE_MAP) title="Architecture map"; body="Document the stack and commands only after verifying them." ;;
+      PITFALLS_AND_FIXES) title="Pitfalls and fixes"; body="Use: symptom → root cause → actionable rule; keep entries current." ;;
+      BEST_PRACTICES) title="Best practices"; body="Record concise, verified patterns that apply to this project." ;;
+    esac
+    printf '# %s\n\n%s\n' "$title" "$body" > "$AI_DOCS/$f.md"
+  fi
+done
+touch "$AI_DOCS/.inbox/learnings.jsonl"
+
 echo "[neon-project-init] Projet prêt : $TARGET_DIR"

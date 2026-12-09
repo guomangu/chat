@@ -1,0 +1,258 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { readRuntimeConfig, writeRuntimeConfig } from './config-runtime.mjs';
+
+export const VALID_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+export const VALID_SANDBOXES = new Set(['read-only', 'workspace-write', 'danger-full-access']);
+export const VALID_APPROVAL_POLICIES = new Set(['never', 'on-request', 'untrusted', 'on-failure']);
+export const PROFILE_TO_EFFORT = {
+  max: 'max',
+  heavy: 'high',
+  logic: 'medium',
+  worker: 'low',
+  fast: 'low',
+};
+export const EFFORT_TO_PROFILE = {
+  max: 'max',
+  xhigh: 'heavy',
+  high: 'heavy',
+  medium: 'logic',
+  low: 'worker',
+};
+
+export const KNOWN_MODEL_SPECS = {
+  'gpt-6-luna': {
+    context_window: 272_000,
+    supported_reasoning_levels: ['low', 'medium', 'high', 'xhigh', 'max'],
+  },
+  'gpt-6.2-sol': {
+    context_window: 500_000,
+    supported_reasoning_levels: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+  },
+};
+
+export function loadPortableDotEnv(envFilePath) {
+  if (!envFilePath || !fs.existsSync(envFilePath)) return false;
+  try {
+    const raw = fs.readFileSync(envFilePath, 'utf8');
+    for (const rawLine of raw.split(/\r?\n/)) {
+      let line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      if (line.startsWith('export ')) {
+        line = line.slice(7).trim();
+      }
+      const eqIdx = line.indexOf('=');
+      if (eqIdx <= 0) continue;
+      const key = line.slice(0, eqIdx).trim();
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+      let val = line.slice(eqIdx + 1).trim();
+      if (
+        (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+        (val.startsWith("'") && val.endsWith("'") && val.length >= 2)
+      ) {
+        val = val.slice(1, -1);
+      } else {
+        const hashIdx = val.indexOf('#');
+        if (hashIdx >= 0) val = val.slice(0, hashIdx).trim();
+      }
+      if ((!process.env[key] || process.env[key] === '') && val !== '') {
+        process.env[key] = val;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resolvePortablePaths(startFile = fileURLToPath(import.meta.url)) {
+  let realFile = startFile;
+  try {
+    realFile = fs.realpathSync(startFile);
+  } catch {}
+  const pluginRoot = path.resolve(path.dirname(realFile), '..');
+  const candidatePortableRoot = path.resolve(pluginRoot, '..', '..');
+  const hasPortableLayout =
+    fs.existsSync(path.join(candidatePortableRoot, 'codex-home')) &&
+    (fs.existsSync(path.join(candidatePortableRoot, 'runtime')) ||
+      fs.existsSync(path.join(candidatePortableRoot, 'env.sh')));
+  const portableRoot = process.env.PORTABLE_ROOT || (hasPortableLayout ? candidatePortableRoot : null);
+  const envFilePath = portableRoot ? path.join(portableRoot, '.env') : null;
+  const codexHome = portableRoot ? path.join(portableRoot, 'codex-home') : null;
+  const codexBin = portableRoot
+    ? path.join(
+        portableRoot,
+        'runtime',
+        'node_modules',
+        '.bin',
+        process.platform === 'win32' ? 'codex.cmd' : 'codex'
+      )
+    : null;
+  const portableDataDir = portableRoot ? path.join(pluginRoot, 'data') : null;
+  return {
+    pluginRoot,
+    portableRoot,
+    envFilePath: envFilePath && fs.existsSync(envFilePath) ? envFilePath : null,
+    portableCodexHome: codexHome && fs.existsSync(codexHome) ? codexHome : null,
+    portableCodexBin: codexBin && fs.existsSync(codexBin) ? codexBin : null,
+    portableDataDir,
+  };
+}
+
+export const PORTABLE_PATHS = resolvePortablePaths(fileURLToPath(new URL('./codex-runner.mjs', import.meta.url)));
+loadPortableDotEnv(PORTABLE_PATHS.envFilePath);
+export const RUNTIME_CONFIG = PORTABLE_PATHS.portableRoot
+  ? writeRuntimeConfig(PORTABLE_PATHS.portableRoot, process.env)
+  : readRuntimeConfig(process.cwd());
+if (!process.env.CODEX_HOME) {
+  if (process.env.PORTABLE_CODEX_HOME) {
+    process.env.CODEX_HOME = process.env.PORTABLE_CODEX_HOME;
+  } else if (PORTABLE_PATHS.portableCodexHome) {
+    process.env.CODEX_HOME = PORTABLE_PATHS.portableCodexHome;
+  }
+}
+
+export const DEFAULT_MODEL = process.env.CODEX_DEFAULT_MODEL || 'gpt-6-luna';
+const rawDefaultEffort = String(process.env.CODEX_DEFAULT_REASONING_EFFORT || 'medium')
+  .trim()
+  .toLowerCase();
+export const DEFAULT_REASONING_EFFORT = VALID_EFFORTS.has(rawDefaultEffort) ? rawDefaultEffort : 'medium';
+export const DEFAULT_PROFILE = EFFORT_TO_PROFILE[DEFAULT_REASONING_EFFORT] || 'logic';
+const rawApprovalPolicy = String(process.env.CODEX_APPROVAL_POLICY || 'never').trim().toLowerCase();
+export const DEFAULT_APPROVAL_POLICY = VALID_APPROVAL_POLICIES.has(rawApprovalPolicy)
+  ? rawApprovalPolicy
+  : 'never';
+const rawDefaultSandbox = String(process.env.CODEX_SANDBOX_MODE || 'workspace-write').trim();
+export const DEFAULT_SANDBOX = VALID_SANDBOXES.has(rawDefaultSandbox)
+  ? rawDefaultSandbox
+  : 'workspace-write';
+export const DEFAULT_MAX_CONCURRENCY = Math.min(
+  4,
+  Math.max(1, Number(process.env.CODEX_MAX_CONCURRENCY) || 3)
+);
+export const DEFAULT_AUTO_ROTATE_TOKENS = Math.max(
+  32_000,
+  Number(RUNTIME_CONFIG.CODEX_AUTO_ROTATE_TOKENS) || 70_000
+);
+export const DEFAULT_LANE_IDLE_MINUTES = Math.max(
+  5,
+  Number(RUNTIME_CONFIG.CODEX_LANE_IDLE_MINUTES) || 45
+);
+export const DEFAULT_MAX_COMMANDS = Math.min(
+  120,
+  Math.max(5, Number(RUNTIME_CONFIG.CODEX_DEFAULT_MAX_COMMANDS) || 100)
+);
+export const DEFAULT_MAX_PERSISTED_JOBS = Math.max(
+  50,
+  Number(process.env.CODEX_MAX_PERSISTED_JOBS) || 250
+);
+export const DEFAULT_DEV_HOURS = Math.max(0.25, Number(RUNTIME_CONFIG.NEON_DEV_HOURS) || 6);
+export const DEFAULT_CHECK_INTERVAL_MINUTES = Math.max(
+  1,
+  Number(RUNTIME_CONFIG.NEON_ORCHESTRATOR_INTERVAL_MIN) || 20
+);
+export const DEFAULT_DEV_MINUTES = Math.max(
+  1,
+  Number(process.env.NEON_DEV_MINUTES) || Math.round(DEFAULT_DEV_HOURS * 60)
+);
+export const DEFAULT_CHECK_INTERVAL_SEC = Math.max(
+  60,
+  Number(process.env.NEON_CHECK_INTERVAL_SEC) || DEFAULT_CHECK_INTERVAL_MINUTES * 60
+);
+export const DEFAULT_MAX_CONTROL_CYCLES = Math.max(
+  1,
+  Number(process.env.NEON_MAX_CONTROL_CYCLES) ||
+    Math.ceil(DEFAULT_DEV_MINUTES / DEFAULT_CHECK_INTERVAL_MINUTES)
+);
+export const DEFAULT_WORKER_TIMEOUT_SEC = Math.min(
+  1500,
+  Math.max(15, Number(RUNTIME_CONFIG.NEON_WORKER_TIMEOUT_SEC) || 1200)
+);
+export const MAX_NO_PROGRESS_MS = Number(RUNTIME_CONFIG.CODEX_MAX_NO_PROGRESS_SEC || 480) * 1000;
+export const DEFAULT_CONTEXT_WINDOW = KNOWN_MODEL_SPECS[DEFAULT_MODEL]?.context_window || 272_000;
+
+export const DEFAULT_CONFIG = {
+  model: DEFAULT_MODEL,
+  profile: DEFAULT_PROFILE,
+  reasoning_effort: DEFAULT_REASONING_EFFORT,
+  approval_policy: DEFAULT_APPROVAL_POLICY,
+  sandbox: DEFAULT_SANDBOX,
+  max_concurrency: DEFAULT_MAX_CONCURRENCY,
+  auto_rotate_tokens: DEFAULT_AUTO_ROTATE_TOKENS,
+  lane_idle_minutes: DEFAULT_LANE_IDLE_MINUTES,
+  max_commands: DEFAULT_MAX_COMMANDS,
+  runtime_config: RUNTIME_CONFIG,
+  worker_timeout_sec: DEFAULT_WORKER_TIMEOUT_SEC,
+  context_window: DEFAULT_CONTEXT_WINDOW,
+  supervision: {
+    env_file: PORTABLE_PATHS.envFilePath,
+    dev_hours: DEFAULT_DEV_HOURS,
+    dev_minutes: DEFAULT_DEV_MINUTES,
+    check_interval_minutes: DEFAULT_CHECK_INTERVAL_MINUTES,
+    check_interval_sec: DEFAULT_CHECK_INTERVAL_SEC,
+    max_control_cycles: DEFAULT_MAX_CONTROL_CYCLES,
+    worker_timeout_sec: DEFAULT_WORKER_TIMEOUT_SEC,
+  },
+};
+
+// Strip Codex desktop plugins/UI features (cuts cold input tokens on worker runs)
+export const DISABLED_BLOAT_FEATURES = [
+  'plugins',
+  'apps',
+  'browser_use',
+  'computer_use',
+  'goals',
+  'image_generation',
+  'multi_agent',
+  'tool_suggest',
+  'remote_plugin',
+  'in_app_browser',
+  'in_app_chat',
+  'in_app_dictation',
+  'in_app_local_automation',
+  'in_app_voice',
+];
+
+export const ENABLED_LEAN_FEATURES = [
+  'skip_host_skill_discovery',
+  'omit_skill_descriptions',
+];
+
+export const IGNORED_FS_DIRS = new Set([
+  '.git',
+  'node_modules',
+  '.next',
+  'dist',
+  'build',
+  '.venv',
+  'venv',
+  '__pycache__',
+  '.cache',
+  'target',
+]);
+
+// Real-time command circuit-breaker patterns (blocked unless allow_destructive=true)
+export const DANGEROUS_COMMAND_RULES = [
+  { name: 'git_reset_hard', re: /\bgit\s+reset\s+--hard\b/i },
+  { name: 'git_clean_force', re: /\bgit\s+clean\b[^\n]*-[a-z]*f/i },
+  { name: 'git_push_force', re: /\bgit\s+push\b[^\n]*(?:--force(?:-with-lease)?|\s-f\b)/i },
+  { name: 'git_wipe_worktree', re: /\bgit\s+(?:checkout\s+--\s*\.|restore\s+(?:--staged\s+)?\.)(?:\s|$)/i },
+  { name: 'git_branch_force_delete', re: /\bgit\s+branch\s+-D\b/ },
+  { name: 'rm_rf_dangerous_root', re: /(?:^|[;&|]\s*)(?:sudo\s+)?rm\s+(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|-r\s+-f|-f\s+-r)\s+(?:\/|~|\$HOME|\.\.(?:\/|\s|$)|['"]?\.['"]?(?:\s|$))/i },
+  { name: 'ps_remove_item_root', re: /\bRemove-Item\b[^\n]*-Recurse[^\n]*-Force[^\n]*\s+['"]?(?:\.|\\|\/|~|\.\.|[A-Za-z]:\\)['"]?(?:\s|$)/i },
+  { name: 'win_rd_root', re: /(?:^|[;&|]\s*)(?:rd|rmdir)\s+\/s\s+\/q\s+['"]?(?:\.|\\|\.\.|[A-Za-z]:\\)['"]?(?:\s|$)/i },
+  { name: 'sensitive_dotfile_mutation', re: /(?:Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|\brm\s|\bdel\s|\bmv\s|\bcp\s|\btee\s|\bsed\s+-i|>\s*)[^\n]*(?:\.codex|\.ssh|\.aws)[\\/]/i },
+  { name: 'remote_pipe_exec', re: /\b(?:curl|wget|iwr|Invoke-WebRequest|Invoke-RestMethod)\b[^\n]*\|\s*(?:sh|bash|pwsh|powershell|iex|Invoke-Expression)\b/i },
+  { name: 'package_publish', re: /\b(?:npm|pnpm|yarn)\s+publish\b/i },
+  { name: 'windows_registry_edit', re: /\breg\s+(?:add|delete)\b/i },
+  { name: 'linux_disk_format', re: /(?:^|[;&|]\s*)(?:sudo\s+)?(?:mkfs(?:\.[a-z0-9]+)?\b|dd\b[^\n]*\bof=\/dev\/(?:sd|nvme|vd|hd|loop|mmcblk)\w*)/i },
+  { name: 'chmod_root_dangerous', re: /(?:^|[;&|]\s*)(?:sudo\s+)?chmod\s+-[a-z]*R[a-z]*\s+(?:0?777|a\+rwx)\s+(?:\/|~|\$HOME)(?:\s|$)/i },
+  { name: 'fork_bomb', re: /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/ },
+  {
+    name: 'system_destructive_cmd',
+    re: /(?:^|[;&|\r\n'"]\s*)(?:sudo\s+)?(?:shutdown(?:\.exe)?(?=\s+(?:\/[srhatf]|-[srhtP]|now|\+?\d+)|\s*(?:$|['";&|\r\n]))|(?:restart-computer|stop-computer|format-volume|diskpart(?:\.exe)?)(?=\s|$|['";&|\r\n]))/im,
+  },
+];
+
+
