@@ -214,6 +214,13 @@ export const DISABLED_BLOAT_FEATURES = [
   'in_app_voice',
 ];
 
+export function checkDangerousCommand(command) {
+  if (!command || typeof command !== 'string') return null;
+  for (const rule of DANGEROUS_COMMAND_RULES) {
+    if (rule.re.test(command)) return rule.name;
+  }
+  return null;
+}
 export const ENABLED_LEAN_FEATURES = [
   'skip_host_skill_discovery',
   'omit_skill_descriptions',

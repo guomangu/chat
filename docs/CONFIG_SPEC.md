@@ -8,6 +8,7 @@ Valeurs par défaut du profil Luna medium; bornes appliquées par `config-runtim
 | `NEON_ORCHESTRATOR_INTERVAL_MIN` | 20 | 0.1–30 | Public; tick demandé |
 | `NEON_ORCHESTRATOR_MAX_INTERVAL_MIN` | 30 | 1–60 | Public; plafond absolu |
 | `NEON_HEARTBEAT_SEC` | 60 | 5–600 | Public; lease job |
+| `NEON_JOB_LEASE_TTL_SEC` | 180 | 30–3600 | Public; détection de job stale |
 | `NEON_WORKER_TIMEOUT_SEC` | 1200 | 15–1500 | Public; arrêt job |
 | `CODEX_DEFAULT_MAX_COMMANDS` | 100 | 5–120 | Public; plafond shell |
 | `CODEX_MAX_REPEAT_ACTIONS` | 3 | 2–5 | Public; disjoncteur |

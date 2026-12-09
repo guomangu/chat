@@ -13,64 +13,298 @@ import { LoopGuard, ZeroProgressWatchdog } from './loop-guard.mjs';
 import { archiveAndSummarize, terminateProcessGroup, redactSecrets } from './process-exec.mjs';
 import { StateStore } from './state-store.mjs';
 
-const { "+', '.join(config_names)+" } = C;
-const { "+', '.join(util_names)+" } = U;
-const { "+', '.join(rollout_names)+" } = L;
+const { DANGEROUS_COMMAND_RULES, checkDangerousCommand, DEFAULT_APPROVAL_POLICY, DEFAULT_AUTO_ROTATE_TOKENS, DEFAULT_CHECK_INTERVAL_MINUTES, DEFAULT_CHECK_INTERVAL_SEC, DEFAULT_CONFIG, DEFAULT_CONTEXT_WINDOW, DEFAULT_DEV_HOURS, DEFAULT_DEV_MINUTES, DEFAULT_LANE_IDLE_MINUTES, DEFAULT_MAX_COMMANDS, DEFAULT_MAX_CONCURRENCY, DEFAULT_MAX_CONTROL_CYCLES, DEFAULT_MAX_PERSISTED_JOBS, DEFAULT_MODEL, DEFAULT_PROFILE, DEFAULT_REASONING_EFFORT, DEFAULT_SANDBOX, DEFAULT_WORKER_TIMEOUT_SEC, DISABLED_BLOAT_FEATURES, EFFORT_TO_PROFILE, ENABLED_LEAN_FEATURES, IGNORED_FS_DIRS, KNOWN_MODEL_SPECS, MAX_NO_PROGRESS_MS, PORTABLE_PATHS, PROFILE_TO_EFFORT, RUNTIME_CONFIG, VALID_APPROVAL_POLICIES, VALID_EFFORTS, VALID_SANDBOXES, loadPortableDotEnv, resolvePortablePaths } = C;
+const { captureFsSnapshot, captureGitState, comparePathStr, diffFsSnapshots, diffGitStates, execQuick, fileHashShort, globToRegex, isGitRepo, isTransientTempPath, killProcessTree, normalizeCwdKey, normalizeRelPath, pathMatchesAny, pathMatchesPattern, patternsOverlap, redactObject, round1, safeReadJson, sha256Short, toTomlPath, truncateText, workerEnvironment, worktreeFingerprint, writeJsonAtomic } = U;
+const { findRolloutFile, readRolloutCacheStats } = L;
+
+import { RunnerScopes } from './runner-scopes.mjs';
 
 export class RunnerProcess extends RunnerScopes {
-  _updateLaneAfterJob(job) {
-    if (!job.threadId) return;
-    // Never poison a hot lane with a guard-blocked rogue thread
-    if (job.status === 'guard_blocked') return;
+  async _spawnAndRun(opts, onProgress) {
+    const binary = this.resolveCodexBinary();
+    const jobId = `cx_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    const logPath = path.join(this.jobsDir, `${jobId}.jsonl`);
+    const lastMessagePath = path.join(this.jobsDir, `${jobId}.last.txt`);
+    const metaPath = path.join(this.jobsDir, `${jobId}.meta.json`);
 
-    let targetKey = job.trackLane ? job.laneKey : null;
-    if (!targetKey) {
-      for (const [k, rec] of this.lanes.entries()) {
-        if (rec.thread_id === job.threadId) {
-          targetKey = k;
-          break;
-        }
-      }
+    const beforeGit = captureGitState(opts.cwd);
+    const beforeFs = beforeGit ? null : captureFsSnapshot(opts.cwd);
+
+    const args = this._buildArgs({
+      invokeMode: opts.invokeMode,
+      threadId: opts.targetThreadId,
+      cwd: opts.cwd,
+      model: opts.model,
+      reasoningEffort: opts.reasoningEffort,
+      sandbox: opts.sandbox,
+      writableDirs: opts.writableDirs,
+      images: opts.images,
+      lastMessagePath,
+      useSilentWorkerPrompt: opts.useSilentWorkerPrompt,
+      enforceStructuredOutput: opts.enforceStructuredOutput,
+      outputSchemaPath: opts.outputSchemaPath,
+      leanMode: opts.leanMode,
+      serviceTier: opts.serviceTier,
+    });
+
+    const promptText = this._wrapPrompt(opts.task, {
+      invokeMode: opts.invokeMode,
+      enforceStructuredOutput: opts.enforceStructuredOutput,
+      allowedPaths: opts.guardConfig.allowedPaths,
+      forbiddenPaths: opts.guardConfig.forbiddenPaths,
+      readonlyPaths: opts.guardConfig.readonlyPaths,
+    });
+
+    const job = {
+      id: jobId,
+      parentJobId: opts.parentJobId || null,
+      mode: opts.invokeMode,
+      laneName: opts.laneName,
+      laneKey: opts.laneKey,
+      threadReused: opts.threadReused,
+      autoRotatedReason: opts.autoRotatedReason,
+      cwd: opts.cwd,
+      cwdKey: normalizeCwdKey(opts.cwd),
+      model: opts.model,
+      reasoningEffort: opts.reasoningEffort,
+      sandbox: opts.sandbox,
+      binary,
+      logPath,
+      lastMessagePath,
+      metaPath,
+      threadId: opts.targetThreadId || null,
+      status: 'running',
+      startedAt: Date.now(),
+      lastEventAt: Date.now(),
+      finishedAt: null,
+      exitCode: null,
+      signal: null,
+      beforeGit,
+      beforeFs,
+      afterGit: null,
+      afterFs: null,
+      gitRepo: Boolean(beforeGit),
+      fsSnapshotTruncated: Boolean(beforeFs?.truncated),
+      finalFilesChanged: null,
+      finalGitDelta: [],
+      finalGitDiffStat: null,
+      observedCommands: [],
+      observedFileEvents: [],
+      activeCommand: null,
+      eventCount: 0,
+      lastAgentMessage: null,
+      usage: null,
+      rolloutStats: null,
+      errors: [],
+      stderrTail: '',
+      child: null,
+      timeoutTimer: null,
+      done: false,
+      waiters: [],
+      enforceStructuredOutput: opts.enforceStructuredOutput,
+      trackLane: opts.requestedMode === 'exec',
+      guardConfig: opts.guardConfig,
+      guardState: {
+        passed: true,
+        blockedReason: null,
+        offendingCommand: null,
+        scopeViolations: [],
+        autoRevertedFiles: [],
+        ignoredSiblingPaths: [],
+        ignoredTransientFiles: [],
+        maxFilesExceeded: false,
+        loopDetected: false,
+        lastFailedCmd: null,
+        identicalFailStreak: 0,
+      },
+      loopGuard: new LoopGuard({ repeatLimit:Number(RUNTIME_CONFIG.CODEX_MAX_REPEAT_ACTIONS||3) }),
+      progressWatchdog: new ZeroProgressWatchdog({ maxNoProgressMs:MAX_NO_PROGRESS_MS }),
+      commandSequence: 0,
+      noProgressTimer: null,
+      heartbeatTimer: null,
+      noProgressChecks: 0,
+      failureActions: [],
+      lastGitDiffAt: null,
+    };
+    this.stateStore.heartbeat(jobId,{status:'running',lane:opts.laneName,cwd:opts.cwd,started_at:new Date().toISOString()});
+
+    if (job.trackLane) {
+      this.activeLanes.set(opts.laneKey, jobId);
     }
-    if (!targetKey) return;
+    if (job.threadId) {
+      this.activeThreads.set(job.threadId, jobId);
+    }
 
-    const prev = this.lanes.get(targetKey);
-    const sameThread = prev && prev.thread_id === job.threadId;
-    const rs = job.rolloutStats;
-    const ok = job.status === 'completed';
-    const preserveHotOnInterrupt =
-      (job.status === 'timed_out' || job.status === 'cancelled') &&
-      (job.observedCommands?.length || 0) > 0;
+    const logStream = fs.createWriteStream(logPath, { flags: 'a', encoding: 'utf8' });
 
-    const nextRec = {
-      lane_key: targetKey,
-      lane: sameThread ? prev.lane : job.laneName,
-      cwd: job.cwd,
-      model: job.model,
-      reasoning_effort: job.reasoningEffort,
-      sandbox: job.sandbox,
-      thread_id: job.threadId,
-      turns: (sameThread ? prev.turns || 0 : 0) + 1,
-      last_context_tokens:
-        rs?.last_context_tokens ?? (sameThread ? prev.last_context_tokens || 0 : 0),
-      last_call_cache_hit_pct:
-        rs?.last_call_cache_hit_pct ?? (sameThread ? prev.last_call_cache_hit_pct ?? null : null),
-      total_input_tokens:
-        rs?.thread_total_input_tokens ??
-        (sameThread ? prev.total_input_tokens || 0 : 0) + (job.usage?.input_tokens || 0),
-      total_cached_tokens:
-        rs?.thread_total_cached_tokens ??
-        (sameThread ? prev.total_cached_tokens || 0 : 0) + (job.usage?.cached_input_tokens || 0),
-      created_at: sameThread ? prev.created_at : job.startedAt,
-      last_used_at: job.finishedAt || Date.now(),
-      last_status: job.status,
-      consecutive_failures:
-        ok || preserveHotOnInterrupt
-          ? 0
-          : (sameThread ? prev.consecutive_failures || 0 : 0) + 1,
+    const child = spawn(binary, args, {
+      cwd: opts.cwd,
+      env: workerEnvironment(opts),
+      stdio: ['pipe', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32',
+      windowsHide: true,
+    });
+    job.child = child;
+    this.jobs.set(jobId, job);
+
+    child.stdin.on('error', () => {});
+    child.stdin.end(promptText, 'utf8');
+
+    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    let progressFingerprint=worktreeFingerprint(opts.cwd);
+    rl.on('line', (line) => {
+      if (!line.trim()) return;
+      job.eventCount++;
+      job.lastEventAt = Date.now();
+      let safeLine=line;
+      try {
+        const evt=JSON.parse(line);
+        if(evt?.type==='item.completed'&&evt.item?.type==='command_execution'){
+          job.commandSequence++;
+          const output=String(evt.item.aggregated_output||'');
+          const archived=archiveAndSummarize(output,{cwd:opts.cwd,rootDir:PORTABLE_PATHS.portableRoot||opts.cwd,jobId,sequence:job.commandSequence,maxChars:Number(RUNTIME_CONFIG.CODEX_MAX_OUTPUT_CHARS||4000)});
+          evt.item.aggregated_output=archived.output;
+          if(archived.archived_path)evt.item.output_archive=archived.archived_path;
+          const fingerprint=worktreeFingerprint(opts.cwd);
+          if(fingerprint!==progressFingerprint){progressFingerprint=fingerprint;job.lastGitDiffAt=new Date().toISOString();this.stateStore.heartbeat(jobId,{status:'running',last_git_diff_at:job.lastGitDiffAt});}
+          job.progressWatchdog.observe(fingerprint);
+        }
+        safeLine=JSON.stringify(redactObject(evt));
+      }catch{safeLine=redactSecrets(line);}
+      logStream.write(safeLine+'\n');
+      this._handleJsonlLine(job,safeLine,onProgress);
+    });
+
+    child.stderr.on('data', (chunk) => {
+      const s = chunk.toString('utf8');
+      job.stderrTail = (job.stderrTail + s).slice(-8192);
+    });
+
+    const finalize = (status, exitCode, signal) => {
+      if (job.done) return;
+      job.done = true;
+      job.finishedAt = Date.now();
+      job.exitCode = exitCode;
+      job.signal = signal || null;
+      job.activeCommand = null;
+
+      if (job.timeoutTimer) {
+        clearTimeout(job.timeoutTimer);
+        job.timeoutTimer = null;
+      }
+      if(job.noProgressTimer){clearInterval(job.noProgressTimer);job.noProgressTimer=null;}
+      if(job.heartbeatTimer){clearInterval(job.heartbeatTimer);job.heartbeatTimer=null;}
+
+      if (job.trackLane && this.activeLanes.get(job.laneKey) === jobId) {
+        this.activeLanes.delete(job.laneKey);
+      }
+      if (job.threadId && this.activeThreads.get(job.threadId) === jobId) {
+        this.activeThreads.delete(job.threadId);
+      }
+
+      if (job.status === 'running') {
+        job.status = status;
+      }
+      this.stateStore.heartbeat(jobId,{status:job.status,finished_at:new Date().toISOString(),last_git_diff_at:job.lastGitDiffAt});
+
+      job.afterGit = captureGitState(opts.cwd);
+      job.afterFs = job.afterGit ? null : captureFsSnapshot(opts.cwd);
+      if (job.afterFs?.truncated) {
+        job.fsSnapshotTruncated = true;
+      }
+
+      // Run post-execution scope cage audit & auto-revert unauthorized mutations
+      this._auditAndEnforcePostRunScope(job);
+
+      try {
+        if (fs.existsSync(lastMessagePath)) {
+          const fileMsg = fs.readFileSync(lastMessagePath, 'utf8').trim();
+          if (fileMsg) job.lastAgentMessage = fileMsg;
+        }
+      } catch {}
+
+      if (job.threadId) {
+        job.rolloutStats = readRolloutCacheStats(
+          job.threadId,
+          this._getModelContextWindow(job.model)
+        );
+      }
+
+      this._updateLaneAfterJob(job);
+      this._prunePersistedJobs(DEFAULT_MAX_PERSISTED_JOBS);
+
+      try {
+        logStream.end();
+      } catch {}
+
+      const report = redactObject(this.buildJobReport(job));
+      try {
+        fs.writeFileSync(metaPath, JSON.stringify(report, null, 2), 'utf8');
+      } catch {}
+      job.persistedReport = report;
+
+      for (const resolve of job.waiters) {
+        resolve(report);
+      }
+      job.waiters = [];
     };
 
-    this.lanes.set(targetKey, nextRec);
-    this._saveLanes();
+    job.noProgressTimer=setInterval(()=>{
+      if(job.done)return;
+      const current=worktreeFingerprint(opts.cwd);
+      if(current!==progressFingerprint){progressFingerprint=current;job.lastGitDiffAt=new Date().toISOString();this.stateStore.heartbeat(jobId,{status:'running',active_command:job.activeCommand,last_git_diff_at:job.lastGitDiffAt});job.progressWatchdog.observe(current);return;}
+      if(job.activeCommand&&/\b(?:npm|pnpm|yarn|bun|cargo|gradle|mvn|docker|git\s+clone)\b.*\b(?:install|build|compile|download|pull)\b/i.test(job.activeCommand))return;
+      job.noProgressChecks++;
+      if(job.noProgressChecks%15!==0&&Date.now()-job.progressWatchdog.changedAt<MAX_NO_PROGRESS_MS)return;
+      const failure=job.progressWatchdog.observe(current);
+      if(failure&&Date.now()-job.progressWatchdog.changedAt>=MAX_NO_PROGRESS_MS){job.guardState.loopDetected=true;job.status='failed_no_progress';job.loopResult=failure;job.errors.push(JSON.stringify(failure));terminateProcessGroup(child.pid,'SIGTERM');setTimeout(()=>terminateProcessGroup(child.pid,'SIGKILL'),1500).unref();}
+    },Math.max(1000,Math.min(15_000,Number(RUNTIME_CONFIG.CODEX_PROGRESS_CHECK_INTERVAL_SEC||300)*1000)));
+    job.noProgressTimer.unref();
+    job.heartbeatTimer=setInterval(()=>this.stateStore.heartbeat(jobId,{status:job.status,lane:job.laneName,cwd:job.cwd}),Number(RUNTIME_CONFIG.NEON_HEARTBEAT_SEC||60)*1000);
+    job.heartbeatTimer.unref();
+
+    job.timeoutTimer = setTimeout(() => {
+      if (!job.done) {
+        job.status = 'timed_out';
+        job.errors.push(`Timed out after ${opts.timeoutSec}s; worker process tree terminated.`);
+        killProcessTree(child.pid);
+        finalize('timed_out', -1, 'TIMEOUT');
+      }
+    }, opts.timeoutSec * 1000);
+    job.timeoutTimer.unref();
+
+    child.on('error', (err) => {
+      job.errors.push(`Failed to spawn Codex binary: ${err.message}`);
+      finalize('failed', -1, null);
+    });
+
+    child.on('close', (code, signal) => {
+      const ok = code === 0 && job.errors.length === 0;
+      finalize(ok ? 'completed' : 'failed', code, signal);
+    });
+
+    if (opts.isAsync) {
+      return {
+        job_id: jobId,
+        thread_id: job.threadId,
+        lane: job.laneName,
+        thread_reused: job.threadReused,
+        auto_rotated_reason: job.autoRotatedReason,
+        status: 'running',
+        model: job.model,
+        reasoning_effort: job.reasoningEffort,
+        sandbox: job.sandbox,
+        cwd: job.cwd,
+        guard_config: {
+          strict_guard: opts.guardConfig.strictGuard,
+          allowed_paths: opts.guardConfig.allowedPaths,
+          forbidden_paths: opts.guardConfig.forbiddenPaths,
+          max_commands: opts.guardConfig.maxCommands,
+        },
+        log_path: logPath,
+      };
+    }
+
+    return await this.waitForJob(jobId, opts.timeoutSec + 5);
   }
 }

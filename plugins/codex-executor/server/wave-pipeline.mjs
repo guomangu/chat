@@ -3,9 +3,11 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { RUNTIME_DEFAULTS } from './config-runtime.mjs';
-import { appendLearnings, auditAiDocs } from './doc-gardener.mjs';
+import { appendLearnings, auditAiDocs, selectRelevantDocs } from './doc-gardener.mjs';
 import { commitOwnedChanges, createIntegrationWorktree, createLaneWorktree, finalizeIntegration, mergeLaneBranches, removeWorktree } from './lane-isolation.mjs';
 import { buildTesterTask, parseTesterVerdict, planTasksWithTester } from './wave-contracts.mjs';
+import { runFrameworkPreflight } from './preflight.mjs';
+import { redactObject } from './runner-utils.mjs';
 export { parseTesterVerdict, planTasksWithTester } from './wave-contracts.mjs';
 
 function gitText(cwd, args) {
@@ -20,7 +22,10 @@ export async function runIsolatedBatch(runner, repo, worktreesDir, waveId, tasks
   const lanes=[];
   const isolatedTasks=tasks.map((task)=>{
     const worktree=createLaneWorktree(repo,worktreesDir,waveId,task.lane,base);lanes.push({task,worktree});
-    return {...task,cwd:worktree.path,readonly_paths:task.readonly_paths||[],session_mode:'fresh'};
+    const docs=selectRelevantDocs(repo,task.allowed_paths||[]);
+    const notes=docs.map(({path,content})=>`### ${path}\n${content}`).join('\n\n').slice(0,6000);
+    const taskText=notes?`${task.task}\n\nPROJECT MEMORY (read-only, selected for assigned paths):\n${notes}`:task.task;
+    return {...task,task:taskText,cwd:worktree.path,readonly_paths:[...new Set([...(task.readonly_paths||[]),'docs/ai/**'])],session_mode:'fresh'};
   });
   const batch=await runner.runBatch({...params,cwd:repo,tasks:isolatedTasks,session_mode:'fresh'},onProgress);
   const branches=[];
@@ -125,7 +130,7 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
   const setFsm = (next, details = {}) => {
     if (!runner.stateStore) return;
     const current = runner.stateStore.read().state || 'IDLE';
-    if (['COMPLETED','HALTED_BUDGET','HALTED_ERROR'].includes(current)) runner.stateStore.write({ state:'IDLE', jobs:runner.stateStore.read().jobs || {} });
+    if (['COMPLETED','HALTED_BUDGET','HALTED_ERROR'].includes(current) && ['PREFLIGHT','ORCHESTRATOR_PLAN'].includes(next)) runner.stateStore.write({ state:'IDLE', jobs:runner.stateStore.read().jobs || {} });
     const state = runner.stateStore.read().state || 'IDLE';
     if (state === 'IDLE' && next === 'ORCHESTRATOR_PLAN') {
       runner.stateStore.transition('PREFLIGHT', { wave_id:jobId, reason:'wave_started' });
@@ -137,7 +142,7 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
     pipelineJob.eventCount++;
     pipelineJob.lastEventAt = Date.now();
     try {
-      fs.appendFileSync(logPath, `${JSON.stringify({ ts: new Date().toISOString(), ...event })}\n`, 'utf8');
+      fs.appendFileSync(logPath, `${JSON.stringify(redactObject({ ts: new Date().toISOString(), ...event }))}\n`, 'utf8');
     } catch {}
     if (onProgress) onProgress(pipelineJob.eventCount, event.message || event.phase || 'pipeline');
   };
@@ -153,6 +158,10 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
     const worktreesDir=path.join(runner.dataDir,'worktrees',crypto.createHash('sha256').update(cwd).digest('hex').slice(0,12));
 
     let learningsAdded = 0;
+    let criticalIncident = false;
+    let preflightResult=null;
+    const completedWaves = Number(runner.stateStore?.read().completed_waves || 0);
+    const waveNumber = completedWaves + 1;
     const recordReport = (report, role = 'worker') => {
       if (!report) return;
       totalCommands += report.guard_audit?.commands_count || 0;
@@ -163,8 +172,14 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
       }
       const entries = report.structured_output?.learnings || report.worker_ack?.learnings || [];
       if (Array.isArray(entries) && entries.length) {
-        const result = appendLearnings(cwd, entries, { wave_id: jobId, role, timestamp_utc: new Date().toISOString(), commit_sha: null });
+        const result = appendLearnings(cwd, entries, { wave_id: jobId, role, timestamp_utc: new Date().toISOString(), commit_sha: gitText(cwd,['rev-parse','HEAD']) });
         learningsAdded += result.added;
+      }
+      const loopResult=report.loop_result;
+      if(loopResult?.status==='failed_loop_detected'||loopResult?.status==='failed_no_progress'){
+        criticalIncident=true;
+        const result=appendLearnings(cwd,[{kind:'PITFALL',scope_paths:[],symptom:`Worker stopped with ${loopResult.status}.`,root_cause:`Repeated action or unchanged worktree fingerprint: ${JSON.stringify(loopResult.loop_pattern||loopResult.idle_ms||'no progress')}`,rule:'Change the hypothesis and inspect the last real command output before retrying this task.',evidence_cmd:loopResult.last_error_excerpt||loopResult.status,confidence:'HIGH'}],{wave_id:jobId,role,timestamp_utc:new Date().toISOString(),commit_sha:gitText(cwd,['rev-parse','HEAD'])});
+        learningsAdded+=result.added;
       }
     };
 
@@ -174,11 +189,13 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
         runner.stateStore.write({ state:'IDLE', recovered_from:currentFsm, recovered_at:new Date().toISOString(), jobs:runner.stateStore.read().jobs || {} });
         appendEvent({ phase:'recovery', message:`Recovered stale FSM state ${currentFsm}` });
       }
-      if (runner.stateStore?.read().state === 'CHECKPOINT') setFsm('ORCHESTRATOR_PLAN', { reason:'next_wave' });
-      else setFsm('ORCHESTRATOR_PLAN', { reason:'plan_ready' });
+      setFsm('PREFLIGHT', { reason:'wave_preflight' });
+      preflightResult=runFrameworkPreflight(cwd,path.resolve(runner.pluginRoot,'../..'));
+      appendEvent({phase:'PREFLIGHT',message:`Preflight passed; free disk ${Math.floor(preflightResult.free_bytes/1024**3)} GiB`});
+      setFsm('ORCHESTRATOR_PLAN', { reason:'preflight_passed' });
       setFsm('WORKERS_RUNNING', { reason:'workers_started' });
       appendEvent({ phase: 'workers_round_0', message: `Starting ${normalizedTasks.length} parallel workers` });
-      const sourceStatus=gitText(cwd,['status','--porcelain','--untracked-files=all']).split(/\r?\n/).filter((line)=>line && !line.slice(3).replaceAll('\\','/').startsWith('.neon/'));
+      const sourceStatus=gitText(cwd,['status','--porcelain','--untracked-files=all']).split(/\r?\n/).filter((line)=>{const p=line.slice(3).replaceAll('\\','/');return line&&!p.startsWith('.neon/')&&p!=='docs/ai/.inbox/learnings.jsonl';});
       if(sourceStatus.length)throw new Error('Worktree isolation requires a clean starting tree; preserve or commit existing changes before launching this wave.');
       integrationWorktree=createIntegrationWorktree(cwd,worktreesDir,jobId);
       integrationCwd=integrationWorktree.path;
@@ -202,16 +219,18 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
           workerLanes,
           isFinalAllowedRound: round >= maxLoops,
         });
+        const testerDocs=selectRelevantDocs(cwd,testerAllowedPaths);
+        const testerNotes=testerDocs.map(({path,content})=>`### ${path}\n${content}`).join('\n\n').slice(0,6000);
 
         const testerReport = await runner.runTask(
           {
             mode: 'exec',
             cwd: integrationCwd,
             lane: testerLane,
-            task: testerPrompt,
+            task: testerNotes?`${testerPrompt}\n\nPROJECT MEMORY (read-only, selected for audited paths):\n${testerNotes}`:testerPrompt,
             allowed_paths: testerAllowedPaths,
             forbidden_paths: testerForbiddenPaths,
-            readonly_paths: Array.isArray(tester.readonly_paths)?tester.readonly_paths:[],
+            readonly_paths: [...new Set([...(Array.isArray(tester.readonly_paths)?tester.readonly_paths:[]),'docs/ai/**'])],
             output_schema_path: runner.testerOutputSchemaPath,
             use_silent_worker_prompt: false,
             model: tester.model || params.model,
@@ -295,13 +314,13 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
       pipelineJob.done = true;
       pipelineJob.finishedAt = Date.now();
       pipelineJob.finalFilesChanged = [...fileSet.values()];
-      const docAudit = learningsAdded >= 3 || finalVerdict.status === 'VETO'
-        ? auditAiDocs(cwd, { maxBytes: Number(process.env.NEON_DOC_MAX_BYTES) || 4000, indexMaxBytes: Number(process.env.NEON_DOC_INDEX_MAX_BYTES) || 1500 })
-        : { ok: true, errors: [], files: 0 };
-      const docCurationRequired = learningsAdded >= 3 || !docAudit.ok || finalVerdict.status === 'VETO';
+      const docAudit = auditAiDocs(cwd, { maxBytes: RUNTIME_DEFAULTS.NEON_DOC_MAX_BYTES, indexMaxBytes: RUNTIME_DEFAULTS.NEON_DOC_INDEX_MAX_BYTES });
+      const curationInterval = RUNTIME_DEFAULTS.NEON_DOC_CURATION_EVERY_WAVES;
+      const scheduledCuration = waveNumber % curationInterval === 0;
+      const docCurationRequired = learningsAdded >= 3 || criticalIncident || !docAudit.ok || preflightResult?.doc_curation_required || finalVerdict.status === 'VETO' || scheduledCuration;
       if (docCurationRequired) setFsm('DOC_CURATION', { reason:'documentation_guard_triggered' });
       setFsm('CHECKPOINT', { reason:finalVerdict.status.toLowerCase(), commands_count:totalCommands });
-      if (runner.stateStore) runner.stateStore.write({ ...runner.stateStore.read(), wave_completed_at:new Date().toISOString(), wave_id:jobId });
+      if (runner.stateStore) runner.stateStore.write({ ...runner.stateStore.read(), completed_waves:waveNumber, wave_completed_at:new Date().toISOString(), wave_id:jobId });
       if (docCurationRequired) appendEvent({ phase:'DOC_CURATION', message:`Documentation curation required (${learningsAdded} new learning(s), ${docAudit.errors.length} audit finding(s))` });
       const completeOk = !pipelineJob.cancelled && finalVerdict.status === 'COMPLETE' && allGuardsPassed;
       let integrationResult=null;
@@ -354,6 +373,8 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
           evidence: finalVerdict.evidence,
           learnings_added: learningsAdded,
           doc_curation_required: docCurationRequired,
+          scheduled_curation: scheduledCuration,
+          preflight:preflightResult,
           doc_audit: docAudit,
           integration_branch: integrationWorktree?.branch||null,
           integration_worktree: integrationResult?.passed?null:integrationWorktree?.path||null,
@@ -362,9 +383,10 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
         ...(integrationWorktree?{integration_branch:integrationWorktree.branch,integration_worktree:integrationWorktree.path}:{}),
         log_path: logPath,
       };
-      fs.writeFileSync(metaPath, JSON.stringify(report, null, 2), 'utf8');
-      pipelineJob.persistedReport = report;
-      for (const resolve of pipelineJob.waiters) resolve(report);
+      const safeReport=redactObject(report);
+      fs.writeFileSync(metaPath, JSON.stringify(safeReport, null, 2), 'utf8');
+      pipelineJob.persistedReport = safeReport;
+      for (const resolve of pipelineJob.waiters) resolve(safeReport);
       pipelineJob.waiters = [];
       return report;
     } catch (err) {
@@ -388,9 +410,10 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
         ...(integrationWorktree?{integration_branch:integrationWorktree.branch,integration_worktree:integrationWorktree.path}:{}),
         log_path: logPath,
       };
-      fs.writeFileSync(metaPath, JSON.stringify(report, null, 2), 'utf8');
-      pipelineJob.persistedReport = report;
-      for (const resolve of pipelineJob.waiters) resolve(report);
+      const safeReport=redactObject(report);
+      fs.writeFileSync(metaPath, JSON.stringify(safeReport, null, 2), 'utf8');
+      pipelineJob.persistedReport = safeReport;
+      for (const resolve of pipelineJob.waiters) resolve(safeReport);
       pipelineJob.waiters = [];
       return report;
     }

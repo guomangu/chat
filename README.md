@@ -14,7 +14,7 @@ Les rôles sont distincts. L’architecte termine l’audit et la conception, pu
 
 L’architecte utilise le budget configuré de façon autonome. Chaque tâche précise ses chemins autorisés, ses critères mesurables et ses commandes de vérification. Après l’audit groupé, l’architecte choisit la priorité utile suivante. Chaque worker reçoit un objectif complet et indépendant.
 
-Le fichier `.env` local règle le budget de session (`NEON_DEV_HOURS=6`) et les limites opérationnelles. `neon-wait-jobs` et `neon-supervisor` imposent le tick d’orchestration; aucune tâche artificielle ne doit être créée pour atteindre une durée cible.
+Le fichier `.env` local règle le budget de session (`NEON_DEV_HOURS=6`) et les limites opérationnelles. `neon-wait-jobs` rend la main au tick; `neon-supervisor --watch` attend l’échéance puis retourne le code 10 et les détails à l’hôte, qui reprend l’orchestration. Aucune tâche artificielle ne doit être créée pour atteindre une durée cible.
 
 La demande explicite de l’utilisateur reste prioritaire. Pour la suite, l’orchestrateur applique Pareto afin de sélectionner les améliorations au meilleur rapport valeur/coût, et peut étudier les fonctionnalités éprouvées dans les projets concurrents et sur GitHub. Il les adapte soigneusement à l’architecture et aux conventions du projet pour qu’elles s’intègrent naturellement. Voir [culture_et_protocole_copier_et_faire_mieux.md](./culture_et_protocole_copier_et_faire_mieux.md) pour les critères de recherche et d’intégration.
 
@@ -36,6 +36,8 @@ Vérification locale :
 
 ```bash
 neon-doctor --quick
+neon-doctor --preflight=workspace/mon-projet
+neon-supervisor --watch
 ```
 
 Pour le protocole de travail et le prompt de démarrage, lire [prompt_orchestrator.md](./prompt_orchestrator.md). La référence système est dans [docs/](./docs/); les variables sont documentées dans [.env.example](./.env.example).

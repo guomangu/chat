@@ -9,9 +9,12 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseEnv } from '../plugins/codex-executor/server/config-runtime.mjs';
+import { redactSecrets } from '../plugins/codex-executor/server/process-exec.mjs';
 
 const PORTABLE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const LOOPS_DIR = path.join(PORTABLE_ROOT, 'plugins', 'codex-executor', 'data', 'loops');
+const secretEnv = parseEnv(fs.existsSync(path.join(PORTABLE_ROOT,'.env'))?fs.readFileSync(path.join(PORTABLE_ROOT,'.env'),'utf8'):'');
 
 function parseArgs(argv) {
   const opts = {
@@ -92,7 +95,7 @@ function main() {
     '## 5. Prompt d’Amorçage Concepteur #' + toGen,
     '```text', bootstrapPrompt, '```', '',
   ];
-  fs.writeFileSync(handoffPath, lines.join('\n'), 'utf8');
+  fs.writeFileSync(handoffPath, redactSecrets(lines.join('\n'),secretEnv), 'utf8');
 
   const record = {
     from_generation: fromGen, to_generation: toGen, at: new Date().toISOString(),
@@ -102,13 +105,13 @@ function main() {
 
   prevState.current_generation = toGen;
   prevState.history = [...(prevState.history || []), record].slice(-25);
-  fs.writeFileSync(stateFile, JSON.stringify(prevState, null, 2) + '\n', 'utf8');
+  fs.writeFileSync(stateFile, redactSecrets(JSON.stringify(prevState, null, 2),secretEnv) + '\n', 'utf8');
 
   const out = { ...record, state_file: stateFile, bootstrap_prompt: bootstrapPrompt };
-  if (o.json) console.log(JSON.stringify(out, null, 2));
+  if (o.json) console.log(redactSecrets(JSON.stringify(out, null, 2),secretEnv));
   else {
     console.log(`[handoff] Concepteur #${fromGen} -> #${toGen} prêt : ${handoffPath}`);
-    console.log(`[handoff] Prompt à reprendre dans une nouvelle conversation ChatGPT :\n${bootstrapPrompt}`);
+    console.log(`[handoff] Prompt à reprendre dans une nouvelle conversation ChatGPT :\n${redactSecrets(bootstrapPrompt,secretEnv)}`);
   }
 }
 

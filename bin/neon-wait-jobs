@@ -15,7 +15,7 @@ const PORTABLE_ROOT = path.resolve(path.dirname(fs.realpathSync(__filename)), '.
 loadPortableDotEnv(path.join(PORTABLE_ROOT, '.env'));
 const RUNTIME_CONFIG = writeRuntimeConfig(PORTABLE_ROOT, process.env);
 
-const JOBS_DIR = path.join(PORTABLE_ROOT, 'plugins', 'codex-executor', 'data', 'jobs');
+const JOBS_DIR = process.env.NEON_JOBS_DIR || path.join(PORTABLE_ROOT, 'plugins', 'codex-executor', 'data', 'jobs');
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'failed_loop_detected', 'failed_no_progress', 'timed_out', 'guard_blocked', 'cancelled', 'interrupted']);
 
 function parseArgs(argv) {
@@ -119,7 +119,7 @@ const initiallyRunning = new Set(inspectAll(jobs).running.map((r) => r.id));
 
 if (jobs.length === 0) {
   console.log(JSON.stringify({ all_done: true, reason: 'no_jobs_specified_or_active', elapsed_sec: 0, jobs: [] }, null, 2));
-  process.exitCode = reason === 'orchestrator_tick_due' ? 10 : 0;
+  process.exit(0);
 }
 
 let finished = false;

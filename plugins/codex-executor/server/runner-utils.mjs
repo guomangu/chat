@@ -194,7 +194,7 @@ export function workerEnvironment(opts) {
 export function redactObject(value) {
   if (typeof value === 'string') return redactSecrets(value);
   if (Array.isArray(value)) return value.map(redactObject);
-  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k,v])=>[k,/(?:password|secret|(?:^|_)token$|api_key|(?:^|_)key$)/i.test(k)?'[REDACTED]':redactObject(v)]));
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k,v])=>[k,/(?:password|secret|email|(?:^|_)token$|api_key|(?:^|_)key$)/i.test(k)?'[REDACTED]':redactObject(v)]));
   return value;
 }
 

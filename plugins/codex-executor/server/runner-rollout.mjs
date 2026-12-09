@@ -137,5 +137,3 @@ export function readRolloutCacheStats(threadId, contextWindow = DEFAULT_CONTEXT_
   }
 }
 
-export class CodexRunner {
-
