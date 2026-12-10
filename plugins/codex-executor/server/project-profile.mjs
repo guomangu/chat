@@ -3,7 +3,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
-const MEMORY_PER_WORKER = 2 * 1024 ** 3;
 const TOOL_NAME = /^[A-Za-z0-9._+-]{1,60}$/;
 
 function readJson(file) {
@@ -438,7 +437,7 @@ export function inspectHostResources(configuredMax = 4) {
   const cpuCount = Math.max(1, Number(os.availableParallelism?.() || os.cpus().length || 1));
   const cpuQuota = readCpuQuota();
   const memoryLimitBytes = Math.min(os.totalmem(), readMemoryLimit());
-  const capacity = calculateEffectiveConcurrency({ configuredMax, cpuCount, cpuQuota, memoryLimitBytes });
+  const capacity = calculateEffectiveConcurrency({ configuredMax, cpuCount, cpuQuota });
   return {
     platform: process.platform,
     architecture: process.arch,
@@ -448,14 +447,13 @@ export function inspectHostResources(configuredMax = 4) {
     memory_limit_bytes: memoryLimitBytes,
     configured_max_concurrency: Number(configuredMax) || 1,
     effective_max_concurrency: capacity.effective_max_concurrency,
-    warnings: memoryLimitBytes < MEMORY_PER_WORKER * 2 ? ['Host memory allows only a small worker batch; concurrency was capped.'] : [],
+    warnings: [],
   };
 }
 
-export function calculateEffectiveConcurrency({ configuredMax = 4, cpuCount = 1, cpuQuota = null, memoryLimitBytes = os.totalmem() } = {}) {
+export function calculateEffectiveConcurrency({ configuredMax = 4, cpuCount = 1, cpuQuota = null } = {}) {
   const effectiveCpuCount = cpuQuota === null ? Math.max(1, Number(cpuCount) || 1) : Math.max(1, Math.min(Number(cpuCount) || 1, Math.floor(Number(cpuQuota) || 1)));
-  const memoryWorkers = Math.floor(memoryLimitBytes / MEMORY_PER_WORKER);
-  const effectiveMaxConcurrency = Math.max(0, Math.min(4, Number(configuredMax) || 1, effectiveCpuCount, memoryWorkers));
+  const effectiveMaxConcurrency = Math.max(0, Math.min(4, Number(configuredMax) || 1, effectiveCpuCount));
   return { effective_cpu_count: effectiveCpuCount, effective_max_concurrency: effectiveMaxConcurrency };
 }
 
