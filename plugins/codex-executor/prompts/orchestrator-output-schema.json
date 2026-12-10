@@ -1,0 +1,13 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["decision", "summary", "blocker", "prerequisite", "resume_condition", "evidence"],
+  "properties": {
+    "decision": { "type": "string", "enum": ["continue", "blocked"] },
+    "summary": { "type": "string", "minLength": 1, "maxLength": 1200 },
+    "blocker": { "type": "string", "minLength": 1, "maxLength": 600 },
+    "prerequisite": { "type": "string", "minLength": 1, "maxLength": 600 },
+    "resume_condition": { "type": "string", "minLength": 1, "maxLength": 600 },
+    "evidence": { "type": "string", "minLength": 1, "maxLength": 1200 }
+  }
+}

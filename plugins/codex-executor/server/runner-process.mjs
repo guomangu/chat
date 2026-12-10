@@ -12,6 +12,10 @@ import { runWavePipelineImpl } from './wave-pipeline.mjs';
 import { LoopGuard, ZeroProgressWatchdog } from './loop-guard.mjs';
 import { archiveAndSummarize, terminateProcessGroup, redactSecrets } from './process-exec.mjs';
 import { StateStore } from './state-store.mjs';
+import { captureProcessIdentity } from './process-identity.mjs';
+
+const WORKER_CACHE_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'neon-worker-cache-'));
+try { fs.chmodSync(WORKER_CACHE_ROOT, 0o700); } catch {}
 
 const { DANGEROUS_COMMAND_RULES, checkDangerousCommand, DEFAULT_APPROVAL_POLICY, DEFAULT_AUTO_ROTATE_TOKENS, DEFAULT_CHECK_INTERVAL_MINUTES, DEFAULT_CHECK_INTERVAL_SEC, DEFAULT_CONFIG, DEFAULT_CONTEXT_WINDOW, DEFAULT_DEV_HOURS, DEFAULT_DEV_MINUTES, DEFAULT_LANE_IDLE_MINUTES, DEFAULT_MAX_COMMANDS, DEFAULT_MAX_CONCURRENCY, DEFAULT_MAX_CONTROL_CYCLES, DEFAULT_MAX_PERSISTED_JOBS, DEFAULT_MODEL, DEFAULT_PROFILE, DEFAULT_REASONING_EFFORT, DEFAULT_SANDBOX, DEFAULT_WORKER_TIMEOUT_SEC, DISABLED_BLOAT_FEATURES, EFFORT_TO_PROFILE, ENABLED_LEAN_FEATURES, IGNORED_FS_DIRS, KNOWN_MODEL_SPECS, MAX_NO_PROGRESS_MS, PORTABLE_PATHS, PROFILE_TO_EFFORT, RUNTIME_CONFIG, VALID_APPROVAL_POLICIES, VALID_EFFORTS, VALID_SANDBOXES, loadPortableDotEnv, resolvePortablePaths } = C;
 const { captureFsSnapshot, captureGitState, comparePathStr, diffFsSnapshots, diffGitStates, execQuick, fileHashShort, globToRegex, isGitRepo, isTransientTempPath, killProcessTree, normalizeCwdKey, normalizeRelPath, pathMatchesAny, pathMatchesPattern, patternsOverlap, redactObject, round1, safeReadJson, sha256Short, toTomlPath, truncateText, workerEnvironment, worktreeFingerprint, writeJsonAtomic } = U;
@@ -55,11 +59,10 @@ export class RunnerProcess extends RunnerScopes {
       readonlyPaths: opts.guardConfig.readonlyPaths,
     });
     const parentPipeline = opts.parentJobId ? this.jobs.get(String(opts.parentJobId)) : null;
-    const cacheRoot = path.join(os.tmpdir(), 'neon-worker-cache', String(typeof process.getuid === 'function' ? process.getuid() : 'user'));
     const cacheKey = crypto.createHash('sha256').update(path.resolve(parentPipeline?.cwd || opts.cwd)).digest('hex').slice(0, 16);
-    const cacheDir = path.join(cacheRoot, cacheKey);
+    const cacheDir = path.join(WORKER_CACHE_ROOT, cacheKey);
     fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
-    try { fs.chmodSync(cacheRoot, 0o700); fs.chmodSync(cacheDir, 0o700); } catch {}
+    try { fs.chmodSync(cacheDir, 0o700); } catch {}
 
     const job = {
       id: jobId,
@@ -141,7 +144,8 @@ export class RunnerProcess extends RunnerScopes {
       this.activeThreads.set(job.threadId, jobId);
     }
 
-    const logStream = fs.createWriteStream(logPath, { flags: 'a', encoding: 'utf8' });
+    const logStream = fs.createWriteStream(logPath, { flags: 'a', encoding: 'utf8', mode: 0o600 });
+    try { fs.chmodSync(logPath, 0o600); } catch {}
 
     const child = spawn(binary, args, {
       cwd: opts.cwd,
@@ -152,7 +156,7 @@ export class RunnerProcess extends RunnerScopes {
     });
     job.child = child;
     this.jobs.set(jobId, job);
-    this.stateStore.heartbeat(jobId,{status:'running',pid:child.pid,process_group:process.platform==='win32'?null:child.pid});
+    this.stateStore.heartbeat(jobId,{status:'running',pid:child.pid,process_group:process.platform==='win32'?null:child.pid,process_identity:captureProcessIdentity(child.pid)});
 
     child.stdin.on('error', () => {});
     child.stdin.end(promptText, 'utf8');
@@ -212,7 +216,7 @@ export class RunnerProcess extends RunnerScopes {
       if (job.status === 'running') {
         job.status = status;
       }
-      this.stateStore.heartbeat(jobId,{status:job.status,finished_at:new Date().toISOString(),last_git_diff_at:job.lastGitDiffAt,pid:null,process_group:null});
+      this.stateStore.heartbeat(jobId,{status:job.status,finished_at:new Date().toISOString(),last_git_diff_at:job.lastGitDiffAt,pid:null,process_group:null,process_identity:null});
 
       job.afterGit = captureGitState(opts.cwd);
       job.afterFs = job.afterGit ? null : captureFsSnapshot(opts.cwd);
@@ -225,6 +229,7 @@ export class RunnerProcess extends RunnerScopes {
 
       try {
         if (fs.existsSync(lastMessagePath)) {
+          fs.chmodSync(lastMessagePath, 0o600);
           const fileMsg = fs.readFileSync(lastMessagePath, 'utf8').trim();
           if (fileMsg) job.lastAgentMessage = fileMsg;
         }
@@ -246,7 +251,7 @@ export class RunnerProcess extends RunnerScopes {
 
       const report = redactObject(this.buildJobReport(job));
       try {
-        fs.writeFileSync(metaPath, JSON.stringify(report, null, 2), 'utf8');
+        fs.writeFileSync(metaPath, JSON.stringify(report, null, 2), { encoding: 'utf8', mode: 0o600 });
       } catch {}
       job.persistedReport = report;
 

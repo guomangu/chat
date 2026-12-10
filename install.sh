@@ -142,12 +142,13 @@ suppress_unstable_features_warning = true
 network_proxy = true
 
 [permissions.neon-worker]
-description = "Neon worker: project workspace writes, sensitive files unreadable, command network disabled"
+description = "Neon worker: project workspace writes, sensitive files unreadable, package network allowlist"
 extends = ":workspace"
 
 [permissions.neon-worker.filesystem]
 ":root" = "deny"
 ":minimal" = "read"
+":tmpdir" = "write"
 glob_scan_max_depth = 8
 
 [permissions.neon-worker.filesystem.":workspace_roots"]
@@ -157,8 +158,27 @@ glob_scan_max_depth = 8
 "**/*.env" = "deny"
 "**/*.env.*" = "deny"
 "**/.secrets/**" = "deny"
+"**/.neon/**" = "deny"
+"**/.codex/**" = "deny"
 "**/credentials.json" = "deny"
 "**/secrets.json" = "deny"
+"**/credentials.yaml" = "deny"
+"**/credentials.yml" = "deny"
+"**/credentials.ini" = "deny"
+"**/secrets.toml" = "deny"
+"**/secret.toml" = "deny"
+"**/*token*.json" = "deny"
+"**/*credential*.json" = "deny"
+"**/*credentials*.json" = "deny"
+"**/*service-account*.json" = "deny"
+"**/*serviceaccount*.json" = "deny"
+"**/.git-credentials" = "deny"
+"**/.netrc" = "deny"
+"**/.aws/**" = "deny"
+"**/.ssh/**" = "deny"
+"**/id_rsa" = "deny"
+"**/id_ed25519" = "deny"
+"**/.config/gh/**" = "deny"
 "**/*.pem" = "deny"
 "**/*.p12" = "deny"
 "**/*.pfx" = "deny"
@@ -210,8 +230,27 @@ glob_scan_max_depth = 8
 "**/*.env" = "deny"
 "**/*.env.*" = "deny"
 "**/.secrets/**" = "deny"
+"**/.neon/**" = "deny"
+"**/.codex/**" = "deny"
 "**/credentials.json" = "deny"
 "**/secrets.json" = "deny"
+"**/credentials.yaml" = "deny"
+"**/credentials.yml" = "deny"
+"**/credentials.ini" = "deny"
+"**/secrets.toml" = "deny"
+"**/secret.toml" = "deny"
+"**/*token*.json" = "deny"
+"**/*credential*.json" = "deny"
+"**/*credentials*.json" = "deny"
+"**/*service-account*.json" = "deny"
+"**/*serviceaccount*.json" = "deny"
+"**/.git-credentials" = "deny"
+"**/.netrc" = "deny"
+"**/.aws/**" = "deny"
+"**/.ssh/**" = "deny"
+"**/id_rsa" = "deny"
+"**/id_ed25519" = "deny"
+"**/.config/gh/**" = "deny"
 "**/*.pem" = "deny"
 "**/*.p12" = "deny"
 "**/*.pfx" = "deny"
@@ -245,11 +284,11 @@ if [ ! -f "$CONFIG_TOML" ] || [ "$FORCE_SYNC_CONFIG" -eq 1 ] || grep -qE '^# (Po
   write_managed_config
 fi
 
-"$CODEX_BIN" --strict-config --version >/dev/null 2>&1 || die "config.toml invalide ($CONFIG_TOML)"
 CODEX_VERSION="$("$CODEX_BIN" --version 2>/dev/null | sed -nE 's/.*([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' | head -n1)"
 if [ -z "$CODEX_VERSION" ] || [ "$(printf '%s\n' "0.138.0" "$CODEX_VERSION" | sort -V | head -n1)" != "0.138.0" ]; then
   die "Codex CLI $CODEX_VERSION ne prend pas en charge les profils de permissions requis (minimum 0.138.0). Mettre Codex à jour avec ./install.sh --update-codex."
 fi
+"$CODEX_BIN" --strict-config --version >/dev/null 2>&1 || die "config.toml invalide ($CONFIG_TOML)"
 
 # 6. Synchronisation automatique de la session ChatGPT OAuth déjà connectée (~/.codex -> codex-home/)
 PORTABLE_AUTH_OK=0

@@ -4,10 +4,10 @@ import path from 'node:path';
 export function redactSecrets(text, env = process.env) {
   let out = String(text);
   for (const [key, value] of Object.entries(env)) {
-    if (!value || !/(?:TOKEN|PASSWORD|SECRET|PRIVATE|CREDENTIAL|DATABASE_URL|DB_URL|DSN|COOKIE|AUTHORIZATION|AUTH_TOKEN|BEARER|JWT|API_KEY|EMAIL|(?:^|_)KEY$)/i.test(key)) continue;
+    if (!value || !/(?:TOKEN|PASSWORD|SECRET|PRIVATE|CREDENTIAL|DATABASE_URL|DB_URL|DSN|COOKIE|AUTHORIZATION|AUTH_TOKEN|BEARER|JWT|API_KEY|EMAIL|(?:^|_)KEY$|(?:^|_)(?:URL|URI)$)/i.test(key)) continue;
     out = out.split(value).join('[REDACTED]');
   }
-  return out.replace(/((?:[A-Z0-9_]*(?:PASSWORD|SECRET|PRIVATE|CREDENTIAL|DATABASE_URL|DB_URL|DSN|COOKIE|AUTHORIZATION|AUTH_TOKEN|BEARER|JWT|API_KEY|ACCESS_TOKEN|EMAIL)|[A-Z0-9_]+_KEY|[A-Z0-9_]+_TOKEN)["']?\s*[:=]\s*["']?)[^\s"',}]+/gi, '$1[REDACTED]');
+  return out.replace(/((?:[A-Z0-9_]*(?:PASSWORD|SECRET|PRIVATE|CREDENTIAL|DATABASE_URL|DB_URL|DSN|COOKIE|AUTHORIZATION|AUTH_TOKEN|BEARER|JWT|API_KEY|ACCESS_TOKEN|EMAIL)|[A-Z0-9_]+_(?:KEY|TOKEN|URL|URI))["']?\s*[:=]\s*["']?)[^\s"',}]+/gi, '$1[REDACTED]');
 }
 
 export function archiveAndSummarize(output, { cwd, rootDir = cwd, jobId, sequence, maxChars = 4000, env = process.env } = {}) {

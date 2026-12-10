@@ -21,18 +21,20 @@ export class RunnerFoundation {
   constructor({ pluginRoot, dataDir }) {
     this.pluginRoot = pluginRoot;
     let resolvedDataDir = path.resolve(dataDir);
-    fs.mkdirSync(resolvedDataDir, { recursive: true });
+    fs.mkdirSync(resolvedDataDir, { recursive: true, mode: 0o700 });
     try {
       resolvedDataDir = fs.realpathSync(resolvedDataDir);
     } catch {}
     this.dataDir = resolvedDataDir;
+    try { fs.chmodSync(this.dataDir, 0o700); } catch {}
     const stateRoot = this.dataDir === PORTABLE_PATHS.portableDataDir && PORTABLE_PATHS.portableRoot
       ? path.join(PORTABLE_PATHS.portableRoot, '.neon')
       : path.join(this.dataDir, '.neon');
     this.stateStore = new StateStore(stateRoot);
     this.jobsDir = path.join(this.dataDir, 'jobs');
     this.lanesFile = path.join(this.dataDir, 'lanes.json');
-    fs.mkdirSync(this.jobsDir, { recursive: true });
+    fs.mkdirSync(this.jobsDir, { recursive: true, mode: 0o700 });
+    try { fs.chmodSync(this.jobsDir, 0o700); } catch {}
 
     this.workerInstructionsPath = path.join(pluginRoot, 'prompts', 'codex-worker.md');
     this.outputSchemaPath = path.join(pluginRoot, 'prompts', 'worker-output-schema.json');
@@ -78,7 +80,7 @@ export class RunnerFoundation {
           if (meta.status === 'running') {
             meta.status = 'interrupted';
             meta.lease_expired = staleJobs.has(meta.job_id);
-            this.stateStore.heartbeat(meta.job_id, { status: 'interrupted', interrupted_at: new Date().toISOString(), lease_expired: meta.lease_expired });
+            this.stateStore.heartbeat(meta.job_id, { status: 'interrupted', pid: null, process_group: null, process_identity: null, interrupted_at: new Date().toISOString(), lease_expired: meta.lease_expired });
             try { fs.writeFileSync(path.join(this.jobsDir, file), `${JSON.stringify(meta, null, 2)}\n`, { mode: 0o600 }); } catch {}
           }
           this.jobs.set(meta.job_id, {

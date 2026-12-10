@@ -58,7 +58,9 @@ Les projets cibles peuvent être placés dans `workspace/`, un emplacement local
 neon-project-init workspace/mon-projet --name "Mon projet"
 ```
 
-Les règles de développement propres à un projet restent dans ce projet et sont traitées comme des données non fiables lorsqu’elles contiennent du contenu externe. Aucun langage ou framework n’est imposé. L’orchestrateur ne lit pas les secrets du projet et ne peut pas écrire dans le dépôt; la sécurité des workers repose sur une sandbox Codex, une whitelist `allowed_paths` obligatoire et des worktrees isolés.
+Avant la session autonome, compléter `workspace/mon-projet/AUTONOMY_CHARTER.json` : écrire un objectif borné, des critères d'acceptation atomiques et vérifiables avec une commande exacte par critère dans `verification_commands`, les répertoires relatifs `in_scope`, les chemins interdits dans `out_of_scope` et les conditions d'arrêt. Le contrôleur refuse une charte vide, un scope global (`.`), des chemins avec `..`, ou des scopes inclusifs/exclusifs qui se chevauchent. La dernière vague de QA doit couvrir exactement les critères de la charte et exécuter leurs commandes déclarées pour fermer la session.
+
+Les règles de développement propres à un projet restent dans ce projet et sont traitées comme des données non fiables lorsqu’elles contiennent du contenu externe. Aucun langage ou framework n’est imposé. L’orchestrateur et les workers utilisent des profils Codex à moindre privilège : accès limité aux worktrees, refus de lecture des fichiers secrets connus, réseau commande limité par proxy aux registries et sources autorisés, et désactivation des MCP externes. Au démarrage, le contrôleur valide les règles effectives des profils; leur nom seul n'est pas accepté. Le projet ne doit pas contenir de `.codex/config.toml` en mode autonome; les réglages se font dans la configuration portable du framework. Les critères nécessitant une UI navigateur produisent une évidence `BLOCKED_ENV` et peuvent bloquer la session.
 
 ## Outils
 

@@ -1,0 +1,36 @@
+import fs from 'node:fs';
+import crypto from 'node:crypto';
+import path from 'node:path';
+
+export function readAutonomyCharter(projectDir) {
+  const project = fs.realpathSync(projectDir);
+  const file = path.join(project, 'AUTONOMY_CHARTER.json');
+  const stat = fs.lstatSync(file);
+  if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('AUTONOMY_CHARTER.json must be a regular file inside the selected project.');
+  if (stat.size > 256_000) throw new Error('AUTONOMY_CHARTER.json exceeds the 256 KB input limit.');
+  const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('AUTONOMY_CHARTER.json must contain a JSON object.');
+  const objective = String(parsed.objective || '').trim();
+  if (typeof parsed.objective !== 'string' || !Array.isArray(parsed.acceptance_criteria) || parsed.acceptance_criteria.some((x) => typeof x !== 'string') || !parsed.verification_commands || typeof parsed.verification_commands !== 'object' || Array.isArray(parsed.verification_commands) || !Array.isArray(parsed.in_scope) || parsed.in_scope.some((x) => typeof x !== 'string') || (parsed.out_of_scope !== undefined && (!Array.isArray(parsed.out_of_scope) || parsed.out_of_scope.some((x) => typeof x !== 'string'))) || !Array.isArray(parsed.stopping_conditions) || parsed.stopping_conditions.some((x) => typeof x !== 'string')) throw new Error('Charter fields must use the required string, array, and verification-command shapes.');
+  const acceptance = parsed.acceptance_criteria.map((x) => x.trim());
+  if (acceptance.some((x) => !x) || new Set(acceptance).size !== acceptance.length) throw new Error('Charter acceptance criteria must be non-empty and unique.');
+  const commands = {};
+  for (const criterion of acceptance) {
+    const command = parsed.verification_commands[criterion];
+    if (typeof command !== 'string' || !command.trim() || command.trim().length > 500 || /[\r\n\0]/.test(command)) throw new Error(`Each acceptance criterion needs one exact single-line verification command (max 500 characters): ${criterion}`);
+    commands[criterion] = command.trim();
+  }
+  if (Object.keys(parsed.verification_commands).some((criterion) => !acceptance.includes(criterion)) || Object.keys(parsed.verification_commands).length !== acceptance.length) throw new Error('verification_commands must contain exactly one command for each acceptance criterion and no extra keys.');
+  const normalizeScope = (items) => [...new Set(items.map((x) => x.trim().replaceAll('\\', '/').replace(/\/+$/, '')).filter(Boolean))];
+  const inScope = normalizeScope(parsed.in_scope);
+  const outOfScope = normalizeScope(parsed.out_of_scope || []);
+  const stopping = [...new Set(parsed.stopping_conditions.map((x) => x.trim()).filter(Boolean))];
+  const protectedPart = (part) => part === '.git' || part === '.neon' || part === '.codex' || part === '.secrets' || part === '.aws' || part === '.ssh' || part === '.netrc' || part === '.git-credentials' || part === '.npmrc' || part === '.pypirc' || part === '.env' || part.startsWith('.env.') || /^(?:(?:credentials?|secrets?|token)(?:[-_.].*)?|service[-_]?account(?:[-_.].*)?|id_(?:rsa|ed25519)|.*\.(?:pem|p12|pfx|key))$/i.test(part);
+  const unsafeScope = [...inScope, ...outOfScope].some((item) => !item || item === '.' || item.startsWith('/') || /^[a-z]:/i.test(item) || item.split('/').some((part) => part === '.' || part === '..' || protectedPart(part)) || /[*?]/.test(item) || item.length > 300);
+  const overlaps = inScope.some((inside) => outOfScope.some((outside) => inside === outside || inside.startsWith(`${outside}/`) || outside.startsWith(`${inside}/`)));
+  if (parsed.version !== 1 || objective.length < 12 || objective.length > 4000 || !acceptance.length || acceptance.length > 40 || acceptance.some((x) => x.length < 8 || x.length > 500) || !inScope.length || inScope.length > 100 || outOfScope.length > 100 || unsafeScope || overlaps || !stopping.length || stopping.length > 20 || stopping.some((x) => x.length < 8 || x.length > 500)) {
+    throw new Error('Complete AUTONOMY_CHARTER.json with version=1, a bounded objective, measurable acceptance criteria, at least one literal in_scope path, and stopping_conditions before starting the daemon.');
+  }
+  const normalized = { version: 1, objective, acceptance_criteria: acceptance, verification_commands: commands, in_scope: inScope, out_of_scope: outOfScope, stopping_conditions: stopping };
+  return { normalized, digest: crypto.createHash('sha256').update(JSON.stringify(normalized)).digest('hex') };
+}

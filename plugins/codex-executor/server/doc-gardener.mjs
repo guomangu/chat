@@ -5,6 +5,8 @@ import { redactSecrets } from './process-exec.mjs';
 import { acquireFileLockSync } from './runtime-lock.mjs';
 
 export const LEARNING_KINDS = new Set(['PITFALL','BEST_PRACTICE','INVARIANT','ENV_QUIRK']);
+const MAX_LEARNING_INBOX_BYTES = 1_000_000;
+const MAX_LEARNINGS_PER_BATCH = 100;
 function safeProjectFile(projectDir, filePath) {
   try {
     const root=fs.realpathSync(projectDir); const real=fs.realpathSync(filePath); const rel=path.relative(root,real);
@@ -15,15 +17,42 @@ function safeProjectFile(projectDir, filePath) {
 export function normalizeLearning(item, metadata = {}) {
   if (!item || !LEARNING_KINDS.has(item.kind) || typeof item.rule !== 'string' || !item.rule.trim()) return null;
   const safe=(value)=>redactSecrets(String(value||'').slice(0,2000));
-  return { kind: item.kind, scope_paths: Array.isArray(item.scope_paths) ? item.scope_paths.slice(0,20).map(safe) : [], symptom: safe(item.symptom), root_cause: safe(item.root_cause), rule: safe(item.rule).trim(), evidence_cmd: safe(item.evidence_cmd), confidence: ['HIGH','MEDIUM'].includes(item.confidence) ? item.confidence : 'MEDIUM', verification_status:'unverified_model_claim', ...metadata };
+  return { kind: item.kind, scope_paths: Array.isArray(item.scope_paths) ? item.scope_paths.slice(0,20).map(safe) : [], symptom: safe(item.symptom), root_cause: safe(item.root_cause), rule: safe(item.rule).trim(), evidence_cmd: safe(item.evidence_cmd), confidence: ['HIGH','MEDIUM'].includes(item.confidence) ? item.confidence : 'MEDIUM', verification_status:'unverified_model_claim', wave_id:safe(metadata.wave_id), role:safe(metadata.role), timestamp_utc:safe(metadata.timestamp_utc), commit_sha:safe(metadata.commit_sha) };
 }
 export function appendLearnings(projectDir, entries, metadata = {}) {
-  const inbox = path.join(projectDir, 'docs','ai','.inbox','learnings.jsonl'); fs.mkdirSync(path.dirname(inbox), { recursive: true });
-  const lock=acquireFileLockSync(`${inbox}.lock`,{purpose:'learning-inbox'});
+  const project = fs.realpathSync(projectDir);
+  for (const rel of ['docs','docs/ai','docs/ai/.inbox']) {
+    const dir = path.join(project, rel);
+    try { fs.mkdirSync(dir, { mode: 0o700 }); } catch (error) { if (error?.code !== 'EEXIST') throw error; }
+    const stat = fs.lstatSync(dir);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`Learning inbox directory must not be a symlink: ${rel}`);
+    if (rel.endsWith('.inbox')) try { fs.chmodSync(dir, 0o700); } catch {}
+  }
+  const inbox = path.join(project, 'docs','ai','.inbox','learnings.jsonl');
+  const lockPath = `${inbox}.lock`;
+  for (const file of [inbox, lockPath]) {
+    try { const stat = fs.lstatSync(file); if (!stat.isFile() || stat.isSymbolicLink()) throw new Error(`Learning inbox file must be a regular file: ${file}`); }
+    catch (error) { if (error?.code !== 'ENOENT') throw error; }
+  }
+  const lock=acquireFileLockSync(lockPath,{purpose:'learning-inbox'});
   try {
-    const rows = entries.map((x) => normalizeLearning(x, metadata)).filter(Boolean);
-    if (rows.length) { fs.appendFileSync(inbox, rows.map((x) => JSON.stringify(x)).join('\n') + '\n', { mode: 0o600 }); fs.chmodSync(inbox,0o600); }
-    return { path: inbox, added: rows.length };
+    const rows = (Array.isArray(entries) ? entries : []).slice(0, MAX_LEARNINGS_PER_BATCH).map((x) => normalizeLearning(x, metadata)).filter(Boolean);
+    let used = 0;
+    try { used = fs.statSync(inbox).size; } catch {}
+    const lines = [];
+    let capacityReached = false;
+    for (const row of rows) {
+      const line = `${JSON.stringify(row)}\n`;
+      if (used + Buffer.byteLength(line) > MAX_LEARNING_INBOX_BYTES) { capacityReached = true; break; }
+      lines.push(line); used += Buffer.byteLength(line);
+    }
+    if (lines.length) {
+      const flags = fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW || 0);
+      const fd = fs.openSync(inbox, flags, 0o600);
+      try { fs.fchmodSync(fd, 0o600); fs.writeFileSync(fd, lines.join('')); fs.fsyncSync(fd); }
+      finally { fs.closeSync(fd); }
+    }
+    return { path: inbox, added: lines.length, skipped: (Array.isArray(entries) ? entries.length : 0) - lines.length, capacity_reached: capacityReached || used >= MAX_LEARNING_INBOX_BYTES };
   } finally { lock.release(); }
 }
 export function auditAiDocs(projectDir, { maxBytes = 4000, indexMaxBytes = 1500 } = {}) {

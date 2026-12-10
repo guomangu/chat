@@ -7,7 +7,7 @@ import { acquireFileLockSync } from './runtime-lock.mjs';
 function sanitize(value){
   if(typeof value==='string')return redactSecrets(value);
   if(Array.isArray(value))return value.map(sanitize);
-  if(value&&typeof value==='object')return Object.fromEntries(Object.entries(value).map(([key,item])=>[key,/(?:password|secret|private|credential|database_url|db_url|dsn|cookie|authorization|auth_token|bearer|jwt|email|token|api_key|(?:^|_)key(?:_|$))/i.test(key)?'[REDACTED]':sanitize(item)]));
+  if(value&&typeof value==='object')return Object.fromEntries(Object.entries(value).map(([key,item])=>[key,/(?:password|secret|private|credential|database_url|db_url|dsn|cookie|authorization|auth_token|bearer|jwt|email|token|api_key|(?:^|_)key(?:_|$)|(?:^|_)(?:url|uri)$)/i.test(key)?'[REDACTED]':sanitize(item)]));
   return value;
 }
 
@@ -24,21 +24,47 @@ export const FSM_TRANSITIONS = {
 export class StateStore {
   constructor(dir) {
     this.dir = dir; this.statePath = path.join(dir, 'state.json'); this.eventsPath = path.join(dir, 'events.jsonl'); this.lockPath = path.join(dir, 'state.lock');
+    this.markerPath = path.join(dir, 'state.initialized');
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const stat = fs.lstatSync(dir);
     if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error(`Framework state directory must be a real directory: ${dir}`);
     try { fs.chmodSync(dir, 0o700); } catch {}
+    const lock = acquireFileLockSync(this.lockPath, { purpose: 'state-bootstrap' });
+    try {
+      let stateExists = true;
+      try { const stateStat = fs.lstatSync(this.statePath); if (stateStat.isSymbolicLink() || !stateStat.isFile()) throw new Error('state.json is not a regular file.'); }
+      catch (error) { if (error?.code === 'ENOENT') stateExists = false; else throw error; }
+      let markerExists = true;
+      try {
+        const markerStat = fs.lstatSync(this.markerPath);
+        if (markerStat.isSymbolicLink() || !markerStat.isFile()) throw new Error('state.initialized is not a regular file.');
+        const marker = JSON.parse(fs.readFileSync(this.markerPath, 'utf8'));
+        if (marker?.version !== 1) throw new Error('state.initialized has an unsupported format.');
+        try { fs.chmodSync(this.markerPath, 0o600); } catch {}
+      } catch (error) { if (error?.code === 'ENOENT') markerExists = false; else throw error; }
+      if (!stateExists && markerExists) throw new Error('state.json disappeared after initialization; refusing to reset the autonomous budget. Restore the state file or explicitly repair the framework state.');
+      if (!stateExists) this._writeUnlocked({ state: 'IDLE', jobs: {}, session_started_at: null });
+      if (!markerExists) {
+        const fd = fs.openSync(this.markerPath, 'wx', 0o600);
+        try { fs.writeFileSync(fd, `${JSON.stringify({ version: 1, initialized_at: new Date().toISOString() })}\n`); fs.fsyncSync(fd); }
+        finally { fs.closeSync(fd); }
+        this._syncDirectory();
+      }
+    } finally { lock.release(); }
+  }
+  _syncDirectory() {
+    try { const fd = fs.openSync(this.dir, 'r'); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); } } catch {}
   }
   read() {
     try {
       const stat = fs.lstatSync(this.statePath);
       if (stat.isSymbolicLink() || !stat.isFile()) throw new Error('state.json is not a regular file.');
       const state = JSON.parse(fs.readFileSync(this.statePath, 'utf8'));
-      if (!state || typeof state !== 'object' || Array.isArray(state) || (state.jobs !== undefined && (!state.jobs || typeof state.jobs !== 'object' || Array.isArray(state.jobs)))) throw new Error('state.json does not match the state object contract.');
+      if (!state || typeof state !== 'object' || Array.isArray(state) || (state.state !== undefined && typeof state.state !== 'string') || (state.jobs !== undefined && (!state.jobs || typeof state.jobs !== 'object' || Array.isArray(state.jobs)))) throw new Error('state.json does not match the state object contract.');
       return state;
     }
     catch (error) {
-      if (error?.code === 'ENOENT') return { state: 'IDLE', jobs: {}, session_started_at: null };
+      if (error?.code === 'ENOENT') throw new Error('state.json is missing after state initialization.');
       throw new Error(`Framework state is unreadable; refusing to initialize a new session: ${error.message}`);
     }
   }
@@ -49,6 +75,7 @@ export class StateStore {
     try { fs.writeFileSync(fd, `${JSON.stringify(state, null, 2)}\n`); fs.fsyncSync(fd); }
     finally { fs.closeSync(fd); }
     fs.renameSync(tmp, this.statePath);
+    this._syncDirectory();
     return state;
   }
   write(state) {
@@ -77,7 +104,7 @@ export class StateStore {
       const updated = this._writeUnlocked({ ...state, ...details, state: next, updated_at: now });
       const eventFlags = fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW || 0);
       const eventFd = fs.openSync(this.eventsPath, eventFlags, 0o600);
-      try { fs.writeFileSync(eventFd, `${JSON.stringify(sanitize({ timestamp_utc: now, wave_id: details.wave_id || state.wave_id || null, state_from: from, state_to: next, duration_sec: durationSec, tokens_used: details.tokens_used || 0, commands_count: details.commands_count || 0, reason: details.reason || null }))}\n`); }
+      try { fs.fchmodSync(eventFd, 0o600); fs.writeFileSync(eventFd, `${JSON.stringify(sanitize({ timestamp_utc: now, wave_id: details.wave_id || state.wave_id || null, state_from: from, state_to: next, duration_sec: durationSec, tokens_used: details.tokens_used || 0, commands_count: details.commands_count || 0, reason: details.reason || null }))}\n`); fs.fsyncSync(eventFd); }
       finally { fs.closeSync(eventFd); }
       try { fs.chmodSync(this.eventsPath, 0o600); } catch {}
       return updated;

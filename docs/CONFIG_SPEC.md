@@ -9,7 +9,7 @@ Valeurs par défaut du profil Luna medium; bornes appliquées par `config-runtim
 | `NEON_ORCHESTRATOR_MAX_INTERVAL_MIN` | 30 | 1–60 | Public; plafond absolu |
 | `NEON_ORCHESTRATOR_RUN_TIMEOUT_SEC` | 3600 | 60–7200 | Public; durée murale max d'un tour Codex orchestrateur |
 | `NEON_SESSION_FINALIZE_RESERVE_SEC` | 300 | 60–3600 | Public; réserve finale, aucun nouveau wave-start après sa fenêtre sûre |
-| `NEON_SESSION_LOG_MAX_BYTES` | 500000000 | 10 MB–10 GB | Public; plafond cumulatif des sorties JSONL du daemon par projet/session |
+| `NEON_SESSION_LOG_MAX_BYTES` | 500000000 | 10 MB–10 GB | Public; plafond cumulatif conservé des sorties JSONL du daemon par projet, tous les runs/sessions confondus |
 | `NEON_HEARTBEAT_SEC` | 60 | 5–600 | Public; lease job |
 | `NEON_JOB_LEASE_TTL_SEC` | 180 | 30–3600 | Public; détection de job stale |
 | `NEON_WORKER_TIMEOUT_SEC` | 1200 | 15–1500 | Public; arrêt job |
@@ -26,8 +26,16 @@ Valeurs par défaut du profil Luna medium; bornes appliquées par `config-runtim
 | `NEON_TARGET_WAVE_SIZE_MIN/MAX` | 20/30 | 1–120 | Public; dimensionnement indicatif |
 | `NEON_DOC_MAX_BYTES` / `NEON_DOC_INDEX_MAX_BYTES` | 4000/1500 | bornées | Public; linter projet |
 | `NEON_DOC_CURATION_EVERY_WAVES` | 2 | 1–20 | Public; curation |
-| `GITHUB_TOKEN`, `*_PASSWORD`, `*_SECRET`, `*_KEY`, `*_TOKEN` | — | — | Secret; exclus de la projection et filtrés des workers |
+| `GITHUB_TOKEN`, `*_PASSWORD`, `*_SECRET`, `*_KEY`, `*_TOKEN`, `*_URL`, `*_URI`, `*_EMAIL` | — | — | Sensible; exclus de la projection et filtrés des workers |
 
 Le `.env` local peut remplacer les valeurs par défaut; les bornes restent imposées. Le défaut `NEON_DEV_HOURS=6` a une borne maximale de 168 h. Le daemon reste au premier plan et n'est jamais activé par l'installation. Il lie l'état de session à un seul projet par installation, puis crée un handoff à l'échéance ou lorsqu'il ne reste pas assez de temps pour une vague + QA + réserve de clôture.
 
 `NEON_TESTER_ADMIN_*` est transmis uniquement au rôle testeur. Le reste de l'environnement worker est construit par liste positive; `NEON_WORKER_ENV_ALLOWLIST` ne doit contenir que des paramètres non secrets. Les valeurs correspondant à des noms sensibles sont toujours retirées. Les jobs d'écriture sans `allowed_paths` sont refusés. `danger-full-access` est refusé pour tous les rôles d'une session autonome.
+
+## Profils de permissions Codex
+
+`neon-daemon` et le runner valident les règles effectives exigées : lecture seule de l'orchestrateur, écriture limitée au workspace pour les workers, refus des chemins sensibles connus, proxy réseau actif et domaines explicites. Une simple présence des noms de profils ne suffit pas; les paramètres legacy ou les sections de permissions non reconnues bloquent le démarrage.
+
+`install.sh` configure `neon-readonly` et `neon-worker` et exige Codex CLI 0.138.0 ou ultérieur. Ne pas ajouter en parallèle `sandbox_mode` ou `[sandbox_workspace_write]`: ces réglages historiques désactivent la sélection des profils. Le profil worker peut écrire dans le worktree et son cache temporaire isolé; il ne peut pas lire `.neon/`, `.codex/`, `.env*`, les credential files connus, les clés privées ou les configurations de registry qui peuvent contenir un jeton. L'orchestrateur ne peut que lire le projet via `neon-readonly`.
+
+Le proxy des commandes worker n'autorise que des registries/sources configurés (npm, PyPI, crates.io, Go, Maven/Gradle, NuGet, RubyGems, GitHub source et localhost QA). Un projet avec un registry privé doit ajouter explicitement son domaine aux `[permissions.neon-worker.network.domains]` du `CODEX_HOME` isolé, sans désactiver le proxy. Les MCP externes, Apps et surfaces navigateur ne sont pas contrôlés par ce proxy et restent désactivés dans la session autonome. Les permission profiles sont une fonctionnalité Codex en évolution; après une mise à jour CLI, revoir le profil effectif et ses règles avant d'exploiter l'autonomie.

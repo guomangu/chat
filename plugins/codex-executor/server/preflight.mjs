@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { auditAiDocs } from './doc-gardener.mjs';
+import { isSensitiveKey } from './config-runtime.mjs';
 
 function git(cwd,args){return execFileSync('git',args,{cwd,encoding:'utf8',stdio:['ignore','pipe','pipe'],timeout:15_000,maxBuffer:4*1024*1024}).trim();}
 
@@ -10,7 +11,7 @@ export function runFrameworkPreflight(projectDir,frameworkRoot){
   if(!fs.existsSync(configPath))throw new Error('Preflight: .neon/runtime-config.json is missing.');
   let config;
   try{config=JSON.parse(fs.readFileSync(configPath,'utf8'));}catch{throw new Error('Preflight: runtime-config.json is invalid JSON.');}
-  if(!config.version||!Number.isFinite(Number(config.NEON_DEV_HOURS))||Object.keys(config).some(k=>/(?:PASSWORD|SECRET|(?:^|_)KEY$|(?:^|_)TOKEN$)/i.test(k)))throw new Error('Preflight: runtime-config.json is invalid or contains a sensitive key.');
+  if(!config||typeof config!=='object'||Array.isArray(config)||config.version!==1||!Number.isFinite(Number(config.NEON_DEV_HOURS))||Object.keys(config).some(k=>isSensitiveKey(k)))throw new Error('Preflight: runtime-config.json is invalid or contains a sensitive key.');
   let space;
   try{space=fs.statfsSync(projectDir);}catch(error){throw new Error(`Preflight: cannot inspect free disk space: ${error.message}`);}
   const freeBytes=Number(space.bavail)*Number(space.bsize);
@@ -19,7 +20,7 @@ export function runFrameworkPreflight(projectDir,frameworkRoot){
   const trackedFiles=git(projectDir,['ls-files','-z']).split('\0').filter(Boolean);
   const trackedSecrets=trackedFiles.filter((p)=>{
     const base=path.basename(p).toLowerCase();
-    return ((base==='.env'||base.startsWith('.env.'))&&base!=='.env.example')||/(?:^|\/)(?:credentials\.json|secrets?\.json|id_(?:rsa|ed25519))$/i.test(p)||/\.(?:pem|p12|pfx|key)$/i.test(base)||['.npmrc','.pypirc'].includes(base);
+    return ((base==='.env'||base.startsWith('.env.'))&&base!=='.env.example')||/(?:^|\/)(?:credentials?(?:[-_.][^/]*)?|secrets?(?:[-_.][^/]*)?|token(?:[-_.][^/]*)?|service[-_]?account(?:[-_.][^/]*)?)\.(?:json|ya?ml|toml|ini|pem|p12|pfx)$/i.test(p)||/(?:^|\/)(?:id_(?:rsa|ed25519)|\.aws|\.ssh|\.config\/gh|\.git-credentials|\.netrc)(?:\/|$)/i.test(p)||/\.(?:pem|p12|pfx|key)$/i.test(base)||['.npmrc','.pypirc'].includes(base);
   });
   if(trackedSecrets.length)throw new Error(`Preflight: secret-bearing files must not be tracked in Git: ${trackedSecrets.slice(0,5).join(', ')}.`);
   const stagedPaths=git(projectDir,['ls-files','--stage','-z']).split('\0').filter(Boolean);

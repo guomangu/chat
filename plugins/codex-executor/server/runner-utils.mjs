@@ -183,7 +183,7 @@ export function execQuick(cmd, args, opts = {}) {
 export function workerEnvironment(opts) {
   const systemKeys = new Set(['PATH','HOME','USER','LOGNAME','SHELL','TMPDIR','TMP','TEMP','LANG','LC_ALL','TERM','SYSTEMROOT','WINDIR','COMSPEC','PATHEXT','CI','NO_COLOR','FORCE_COLOR']);
   const customKeys = new Set(String(process.env.NEON_WORKER_ENV_ALLOWLIST || '').split(',').map((x) => x.trim()).filter(Boolean));
-  const secretName = /(?:PASSWORD|SECRET|PRIVATE|CREDENTIAL|DATABASE_URL|DB_URL|DSN|COOKIE|AUTHORIZATION|AUTH_TOKEN|BEARER|JWT|ACCESS_TOKEN|(?:^|_)KEY$|(?:^|_)TOKEN$)/i;
+  const secretName = /(?:PASSWORD|SECRET|PRIVATE|CREDENTIAL|DATABASE_URL|DB_URL|DSN|COOKIE|AUTHORIZATION|AUTH_TOKEN|BEARER|JWT|ACCESS_TOKEN|EMAIL|(?:^|_)KEY$|(?:^|_)TOKEN$|(?:^|_)(?:URL|URI)$)/i;
   const env = {};
   for (const [key, value] of Object.entries(process.env)) {
     const ordinaryRuntimeKey = /^(?:CODEX|NEON)_[A-Z0-9_]+$/.test(key) && !/^NEON_TESTER_ADMIN_/i.test(key);
@@ -191,7 +191,7 @@ export function workerEnvironment(opts) {
     env[key] = value;
   }
   if (opts.cacheDir) {
-    env.TMPDIR = process.env.TMPDIR || path.dirname(opts.cacheDir);
+    env.TMPDIR = path.dirname(opts.cacheDir);
     env.npm_config_cache = path.join(opts.cacheDir, 'npm');
     env.NPM_CONFIG_USERCONFIG = process.platform === 'win32' ? 'NUL' : '/dev/null';
     env.YARN_CACHE_FOLDER = path.join(opts.cacheDir, 'yarn');
@@ -215,7 +215,7 @@ export function workerEnvironment(opts) {
 export function redactObject(value) {
   if (typeof value === 'string') return redactSecrets(value);
   if (Array.isArray(value)) return value.map(redactObject);
-  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k,v])=>[k,/(?:password|secret|private|credential|database_url|db_url|dsn|cookie|authorization|auth_token|bearer|jwt|email|token|api_key|(?:^|_)key(?:_|$))/i.test(k)?'[REDACTED]':redactObject(v)]));
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k,v])=>[k,/(?:password|secret|private|credential|database_url|db_url|dsn|cookie|authorization|auth_token|bearer|jwt|email|token|api_key|(?:^|_)key(?:_|$)|(?:^|_)(?:url|uri)$)/i.test(k)?'[REDACTED]':redactObject(v)]));
   return value;
 }
 

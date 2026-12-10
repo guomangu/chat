@@ -25,6 +25,20 @@ La suite doit couvrir, avant activation en environnement réel :
 - le pré-vol bloque les secrets suivis par Git et chaque commande Git du pipeline a un timeout;
 - un `COMPLETE` est rejeté si un critère manque, si le critère n'est pas copié exactement ou si la commande/code ne correspondent pas aux événements réels du job QA;
 - le planificateur émet le bon schéma, exactement le nombre de tâches configuré et des critères concrets; les handoffs utilisent le même schéma que le checkpoint et n'affirment pas qu'un état est verrouillé sans preuve.
+- une charte valide est normalisée/hashée; charte modifiée, portée large, `..`, scopes qui se chevauchent ou chemins hors scope interrompent/refusent le pipeline;
+- la clôture automatique ne se fait qu'après une vague qui prouve chaque critère de charte et dont la branche d'intégration fusionne sans erreur; `continue`/`blocked` de l'orchestrateur suivent le schéma structuré;
+- le crash/restart récupère PID de l'orchestrateur, jobs, drainage et budget épuisé; le runtime vérifie l'identité Linux (boot ID + compteur de démarrage du PID) avant de tuer un PID persistant;
+- un JSON d'état corrompu échoue en mode fermé; les locks invalides, stale et vivants ont un comportement interprocessus déterministe;
+- les profils Codex bloquent les lectures `.env*`, credentials connus, `.neon/`, `.codex/` et les writes hors worktree, tandis que le proxy ne permet que les domaines configurés;
+- l'orchestrateur ne reçoit pas la racine du framework comme workspace; son snapshot/checkpoint filtré couvre l'état nécessaire et les MCP non autorisés restent désactivés;
+- `writable_dirs` supplémentaires, jobs autonomes sans parent pipeline valide, jobs après terminal/drain et `.codex/config.toml` local sont refusés;
+- les caches de dépendances sont privés au projet et temporaires; l'environnement worker exclut aussi les valeurs `*_EMAIL` et les configurations de registry avec credentials;
+- une règle de permission retirée, élargie, inconnue ou combinée à un réglage legacy bloque le lancement; un MCP externe avec un nom TOML cité est désactivé et une déclaration MCP non prise en charge échoue en mode fermé;
+- la suppression de `.neon/state.json` après création du marqueur `state.initialized` ne réinitialise pas le budget; les écritures atomiques et leur répertoire sont synchronisés;
+- à l'état `blocked`, le contrôleur arrête les jobs actifs avant le handoff; si l'identité PID ne correspond pas, le job devient `orphaned_unverified` et le reset refuse de reprendre tant que le PID reste vivant;
+- au drainage, seuls les jobs du pipeline déjà lancé et sa voie testeur désignée peuvent finir; les voies worker/follow-up et les pipelines autonomes sont refusés;
+- le schéma d'orchestrateur rejette les rapports sans évidence, blocage, prérequis ou condition de reprise non vides.
+- le testeur ne peut fermer une charte avec `echo` ou un autre faux positif: la commande de preuve doit être celle déclarée pour le critère, avec son code zéro et un extrait réellement observé; la vague finale couvre exactement les critères verrouillés.
 
 Cette liste décrit les contrôles attendus, pas un résultat d'exécution. Consigner séparément les commandes et sorties réellement obtenues pour chaque campagne de validation.
 

@@ -129,12 +129,15 @@ export class RunnerBatches extends RunnerTools {
     }
     const activeSession = this.stateStore?.read?.();
     const autonomousSession = ['running','draining'].includes(activeSession?.session_status);
+    if (autonomousSession && params.writable_dirs && (!Array.isArray(params.writable_dirs) || params.writable_dirs.some(Boolean))) {
+      throw new Error('Autonomous jobs cannot add writable directories outside their isolated worktree.');
+    }
     const parentJob = params.parent_job_id ? this.jobs.get(String(params.parent_job_id)) : null;
     if (activeSession?.session_project && ['complete','blocked'].includes(activeSession.session_status)) {
       throw new Error('The autonomous session is terminal. Start a new bounded session explicitly before launching jobs.');
     }
-    if (activeSession?.session_status === 'draining' && (!parentJob?.isPipeline || parentJob.status !== 'running')) {
-      throw new Error('The autonomous session is draining and accepts no new standalone jobs.');
+    if (activeSession?.session_status === 'draining' && (!parentJob?.isPipeline || parentJob.status !== 'running' || String(params.lane || '') !== parentJob.testerLane)) {
+      throw new Error('The autonomous session is draining; only its active pipeline tester may run a final verification job.');
     }
     if (autonomousSession && activeSession.session_project) {
       let sessionRoot = path.resolve(activeSession.session_project);

@@ -5,6 +5,9 @@
 - Read `.neon/runtime-config.json`, `neon-status` and the latest checkpoint at cycle start. Respect the session/project lock and never reset `HALTED_BUDGET` implicitly.
 - The controller owns cadence and relaunch. `neon-wait-jobs` and `neon-supervisor` are wait/diagnostic tools; they do not wake a conversation.
 - The orchestrator runs read-only. Delegate writes to the guarded worktree pipeline.
+- The autonomous permission profile denies reads of `.neon/`, `.codex/`, environment files, and known credential files. The controller injects a sanitized state/checkpoint snapshot instead of granting shell access to private framework state.
+- Keep every autonomous worker/tester `allowed_paths` inside the charter's literal `in_scope` roots and disjoint from `out_of_scope`. A changed charter stops the active session.
+- For closure, run a final wave whose exact acceptance criteria include every charter criterion. The daemon marks the session complete only after evidence passes and integration succeeds.
 - Do not pad work to meet a duration target. Continue to the next useful wave when checks pass.
 - Give each worker a measurable objective, non-empty disjoint `allowed_paths`, read-only shared paths, exact checks and a non-empty list of acceptance criteria.
 - Start workers and tester with fresh context per wave. Include only relevant contracts and indexed project lessons.
@@ -27,10 +30,11 @@
 - Return `BLOCKED_ENV` after one clean relaunch if required services remain unavailable.
 - Each PASS needs exact command, code 0 and a short output excerpt. Report reproduction details for FAIL.
 - Copy each acceptance criterion exactly into the evidence record. The runtime verifies command text and exit status against observed execution.
-- Browser QA is optional and requires explicit acceptance criteria plus an available authorized environment. Never inspect project `.env` files.
+- Browser UI and external Apps/MCP are disabled in the default autonomous profile. Use command-line/local HTTP checks when authorized; report `BLOCKED_ENV` when a browser is essential. Never inspect project `.env` files.
 
 ## Security and operations
 - Runtime code enforces command ceilings, loop detection, timeouts, path scope, output redaction and secret isolation. Prompts are additional guidance, not the enforcement layer.
 - The runtime environment passed to workers is allowlisted; custom names in `NEON_WORKER_ENV_ALLOWLIST` must not contain secrets. `danger-full-access` is blocked in autonomous sessions.
 - Push, publication, deployment and production-changing commands are blocked even when a worker requests destructive-command permission.
+- Workers use a restricted command-network proxy for package registries and approved source hosts. Add required dependency hosts deliberately in the portable permission profile; do not disable the proxy or expose credentials.
 - Do not assume browser/CDP or test credentials exist. Never emit secrets into logs, handoffs or Git.

@@ -29,7 +29,7 @@ done
 TARGET_DIR="${TARGET_DIR:-$(pwd)}"
 mkdir -p "$TARGET_DIR"
 TARGET_DIR="$(cd "$TARGET_DIR" && pwd)"
-PROJECT_NAME="${PROJECT_NAME:-$(basename "$TARGET_DIR")}" 
+PROJECT_NAME="${PROJECT_NAME:-$(basename "$TARGET_DIR")}"
 
 if [ ! -f "$TARGET_DIR/AUTONOMY_CHARTER.json" ]; then
   cat > "$TARGET_DIR/AUTONOMY_CHARTER.json" <<'EOF_CHARTER'
@@ -37,6 +37,7 @@ if [ ! -f "$TARGET_DIR/AUTONOMY_CHARTER.json" ]; then
   "version": 1,
   "objective": "",
   "acceptance_criteria": [],
+  "verification_commands": {},
   "in_scope": [],
   "out_of_scope": [],
   "stopping_conditions": [
