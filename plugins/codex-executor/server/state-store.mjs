@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { redactSecrets } from './process-exec.mjs';
 import { acquireFileLockSync } from './runtime-lock.mjs';
+import { readRuntimeConfig } from './config-runtime.mjs';
 
 function sanitize(value){
   if(typeof value==='string')return redactSecrets(value);
@@ -22,8 +23,12 @@ export const FSM_TRANSITIONS = {
 };
 
 export class StateStore {
-  constructor(dir) {
+  constructor(dir, options = {}) {
     this.dir = dir; this.statePath = path.join(dir, 'state.json'); this.eventsPath = path.join(dir, 'events.jsonl'); this.lockPath = path.join(dir, 'state.lock');
+    const config = readRuntimeConfig(path.dirname(dir));
+    this.maxJobs = Math.max(100, Number(options.maxJobs || config.NEON_STATE_MAX_JOBS) || 500);
+    this.maxEventBytes = Math.max(1_000_000, Number(options.maxEventBytes || config.NEON_EVENT_LOG_MAX_BYTES) || 50_000_000);
+    this.maxEventArchives = Math.max(1, Number(options.maxEventArchives) || 5);
     this.markerPath = path.join(dir, 'state.initialized');
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const stat = fs.lstatSync(dir);
@@ -69,6 +74,7 @@ export class StateStore {
     }
   }
   _writeUnlocked(state) {
+    state.jobs = this._boundedJobs(state.jobs || {});
     const tmp = `${this.statePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
     state=sanitize(state);
     const fd = fs.openSync(tmp, 'wx', 0o600);
@@ -102,6 +108,7 @@ export class StateStore {
       const now = new Date().toISOString();
       const durationSec = state.updated_at ? Math.max(0, Math.round((Date.parse(now) - Date.parse(state.updated_at)) / 1000)) : 0;
       const updated = this._writeUnlocked({ ...state, ...details, state: next, updated_at: now });
+      this._rotateEventsIfNeeded();
       const eventFlags = fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW || 0);
       const eventFd = fs.openSync(this.eventsPath, eventFlags, 0o600);
       try { fs.fchmodSync(eventFd, 0o600); fs.writeFileSync(eventFd, `${JSON.stringify(sanitize({ timestamp_utc: now, wave_id: details.wave_id || state.wave_id || null, state_from: from, state_to: next, duration_sec: durationSec, tokens_used: details.tokens_used || 0, commands_count: details.commands_count || 0, reason: details.reason || null }))}\n`); fs.fsyncSync(eventFd); }
@@ -119,5 +126,28 @@ export class StateStore {
   }
   staleJobs(ttlMs, now = Date.now()) {
     return Object.entries(this.read().jobs || {}).filter(([, job]) => job.status === 'running' && now - Date.parse(job.heartbeat_at || 0) > ttlMs).map(([id]) => id);
+  }
+  _boundedJobs(jobs) {
+    const entries = Object.entries(jobs || {});
+    if (entries.length <= this.maxJobs) return jobs;
+    const active = entries.filter(([, job]) => job?.status === 'running');
+    const terminal = entries.filter(([, job]) => job?.status !== 'running').sort((a, b) => {
+      const aTime = Date.parse(a[1]?.finished_at || a[1]?.updated_at || a[1]?.started_at || 0) || 0;
+      const bTime = Date.parse(b[1]?.finished_at || b[1]?.updated_at || b[1]?.started_at || 0) || 0;
+      return bTime - aTime;
+    });
+    const keep = [...active, ...terminal.slice(0, Math.max(0, this.maxJobs - active.length))];
+    return Object.fromEntries(keep);
+  }
+  _rotateEventsIfNeeded() {
+    let size = 0;
+    try { size = fs.statSync(this.eventsPath).size; } catch {}
+    if (size < this.maxEventBytes) return;
+    const archive = path.join(this.dir, `events.${new Date().toISOString().replaceAll(':', '-')}.${process.pid}.jsonl`);
+    try { fs.renameSync(this.eventsPath, archive); } catch { return; }
+    const archives = fs.readdirSync(this.dir).filter((name) => /^events\.\d{4}-\d{2}-\d{2}T.*\.jsonl$/.test(name)).map((name) => {
+      const file = path.join(this.dir, name); let mtime = 0; try { mtime = fs.statSync(file).mtimeMs; } catch {} return { file, mtime };
+    }).sort((a, b) => b.mtime - a.mtime);
+    for (const stale of archives.slice(this.maxEventArchives)) try { fs.rmSync(stale.file, { force: true }); } catch {}
   }
 }

@@ -11,6 +11,8 @@ QUICK=0
 LIVE=0
 PREFLIGHT=0
 PREFLIGHT_DIR="$PWD"
+QUALIFY=0
+QUALIFY_DIR="$PWD"
 SMOKE=0
 SMOKE_DIR="$PWD"
 for arg in "$@"; do
@@ -19,10 +21,12 @@ for arg in "$@"; do
     --live) LIVE=1 ;;
     --preflight) PREFLIGHT=1 ;;
     --preflight=*) PREFLIGHT=1; PREFLIGHT_DIR="${arg#--preflight=}" ;;
+    --qualify) QUALIFY=1 ;;
+    --qualify=*) QUALIFY=1; QUALIFY_DIR="${arg#--qualify=}" ;;
     --smoke) SMOKE=1 ;;
     --smoke=*) SMOKE=1; SMOKE_DIR="${arg#--smoke=}" ;;
     -h|--help)
-      echo "Usage: neon-doctor [--quick] [--live] [--preflight[=PROJECT_DIR] | --smoke[=PROJECT_DIR]]"
+      echo "Usage: neon-doctor [--quick] [--live] [--preflight[=PROJECT_DIR] | --qualify[=PROJECT_DIR] | --smoke[=PROJECT_DIR]]"
       exit 0
       ;;
   esac
@@ -41,6 +45,25 @@ try {
   console.log('[ROLES] ' + result.roles.join(' → '));
   console.log('[MCP] ' + result.mcp + (result.browser.required ? ' · BrowserOS ' + result.browser.status : ' · BrowserOS not required'));
   console.log('[SCRATCH] ' + result.scratch_project);
+} catch (error) {
+  console.error('[FAIL] ' + error.message);
+  process.exitCode = 1;
+}
+NODE
+  exit $?
+fi
+
+if [ "$QUALIFY" -eq 1 ]; then
+  node --input-type=module - "$QUALIFY_DIR" "$PORTABLE_ROOT" <<'NODE'
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+const [projectDir, frameworkRoot] = process.argv.slice(2);
+try {
+  const { runProjectQualification } = await import(pathToFileURL(path.join(frameworkRoot, 'plugins/codex-executor/server/preflight.mjs')).href);
+  const result = await runProjectQualification(projectDir, frameworkRoot);
+  console.log('[OK] Project verification commands passed in the network-isolated qualification sandbox.');
+  console.log('[QUALIFICATION] ' + result.report_path);
+  console.log('[PROJECT] HEAD ' + result.project_head + ' · ' + result.command_count + ' exact command(s)');
 } catch (error) {
   console.error('[FAIL] ' + error.message);
   process.exitCode = 1;

@@ -27,9 +27,10 @@
     },
     "evidence": {
       "type":"array",
-      "description":"Include exactly matching criterion text and exact command evidence for every declared acceptance criterion. COMPLETE requires the exact command, code zero and evidence excerpt to match runtime-observed output.",
+      "description":"Include exactly matching criterion text and exact command evidence for every declared acceptance criterion. COMPLETE requires the exact command, code zero and evidence excerpt to match runtime-observed output; reviewed test_ids must also appear in that output.",
       "items": {"type":"object","additionalProperties":false,"required":["criterion","command_executed","exit_code","evidence_excerpt","verdict"],"properties":{
         "criterion":{"type":"string"},"command_executed":{"type":"string"},"exit_code":{"type":"integer"},
+        "test_ids":{"type":"array","items":{"type":"string"}},
         "evidence_excerpt":{"type":"string"},"verdict":{"type":"string","enum":["PASS","FAIL","BLOCKED_ENV"]}
       }}
     },

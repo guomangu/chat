@@ -11,6 +11,9 @@ Valeurs par défaut du profil Luna medium; bornes appliquées par `config-runtim
 | `NEON_ORCHESTRATOR_RETRY_BASE_SEC` / `NEON_ORCHESTRATOR_RETRY_MAX_SEC` | 30/300 | 5–3600 / 5–7200 | Public; reprise bornée avec backoff après une erreur transitoire |
 | `NEON_SESSION_FINALIZE_RESERVE_SEC` | 300 | 60–3600 | Public; réserve finale, aucun nouveau wave-start après sa fenêtre sûre |
 | `NEON_SESSION_LOG_MAX_BYTES` | 500000000 | 10 MB–10 GB | Public; plafond cumulatif conservé des sorties JSONL du daemon par projet, tous les runs/sessions confondus |
+| `NEON_JOB_LOG_MAX_BYTES` | 500000000 | 10 MB–10 GB | Public; plafond cumulatif des archives `.neon/logs/`, fichiers tronqués à 50 Mo maximum |
+| `NEON_EVENT_LOG_MAX_BYTES` | 50000000 | 1 MB–2 GB | Public; taille qui déclenche la rotation de `events.jsonl`; cinq archives conservées |
+| `NEON_STATE_MAX_JOBS` | 500 | 100–5000 | Public; nombre maximal de jobs gardés dans `state.json`, sans évincer les jobs actifs |
 | `NEON_HEARTBEAT_SEC` | 60 | 5–600 | Public; lease job |
 | `NEON_JOB_LEASE_TTL_SEC` | 180 | 30–3600 | Public; détection de job stale |
 | `NEON_WORKER_TIMEOUT_SEC` | 1200 | 15–1500 | Public; arrêt job |
@@ -22,7 +25,7 @@ Valeurs par défaut du profil Luna medium; bornes appliquées par `config-runtim
 | `CODEX_LANE_IDLE_MINUTES` | 45 | 5–240 | Public; cache |
 | `CODEX_MAX_OUTPUT_CHARS` | 4000 | 500–20000 | Public; sortie LLM |
 | `CODEX_MAX_CONCURRENCY` | 4 | 1–4 | Public; plafond workers avant réduction selon l'hôte |
-| `NEON_MIN_WORKERS_PER_WAVE` | 1 | 1–4 | Public; minimum compatible avec la capacité réelle de l'hôte |
+| `NEON_MIN_WORKERS_PER_WAVE` | 1 | 1–4 | Public; minimum de workers requis; la vague est refusée si les ressources réelles ne le permettent pas |
 | `NEON_BROWSEROS_START_TIMEOUT_SEC` | 45 | 5–180 | Public; attente de l'endpoint MCP après lancement demandé |
 | `NEON_BROWSEROS_MCP_URL` / `NEON_BROWSEROS_LAUNCH_BIN` | vide / vide | endpoint loopback / chemin absolu | Copier l'URL affichée dans BrowserOS; lancement facultatif de l'application si la charte le requiert |
 | `NEON_WORKER_ENV_ALLOWLIST` | vide | noms de variables exacts | Public; variables non sensibles à transmettre explicitement; les motifs de secrets restent interdits |
@@ -36,6 +39,8 @@ Le `.env` local peut remplacer les valeurs par défaut; les bornes restent impos
 
 `NEON_TESTER_ADMIN_*` est transmis uniquement au rôle testeur. Le reste de l'environnement worker est construit par liste positive; `NEON_WORKER_ENV_ALLOWLIST` ne doit contenir que des paramètres non secrets. Les valeurs correspondant à des noms sensibles sont toujours retirées. Les jobs d'écriture sans `allowed_paths` sont refusés. `danger-full-access` est refusé pour tous les rôles d'une session autonome.
 
+Le pré-vol vérifie l'espace libre du système de fichiers de la racine projet, de `/tmp` et de la racine du framework (minimum 1 Gio pour chaque volume contrôlé). Les archives de qualifications sont conservées sous `.neon/qualifications/` avec limites fixes de 100 rapports et 50 Mo par projet. Le daemon les crée avant le premier processus Codex.
+
 ## Profils de permissions Codex
 
 `neon-daemon` et le runner valident les règles effectives exigées : lecture seule de l'orchestrateur, écriture limitée au workspace pour les workers, refus des chemins sensibles connus, proxy réseau actif et domaines explicites. Une simple présence des noms de profils ne suffit pas; les paramètres legacy ou les sections de permissions non reconnues bloquent le démarrage.
@@ -44,4 +49,6 @@ Le `.env` local peut remplacer les valeurs par défaut; les bornes restent impos
 
 En session autonome, le daemon et les jobs ajoutent l'override Codex `web_search="disabled"`. La recherche Web hébergée est ainsi désactivée; l'accès réseau en ligne de commande reste borné par le proxy et ses hôtes autorisés.
 
-Le proxy des commandes worker n'autorise que des registries/sources configurés (npm, PyPI, crates.io, Go, Maven/Gradle, NuGet, RubyGems, GitHub source et localhost QA). Un projet avec un registry privé doit ajouter explicitement son domaine aux `[permissions.neon-worker.network.domains]` du `CODEX_HOME` isolé, sans désactiver le proxy. Le pré-vol inspecte les manifestes et commandes de vérification, vérifie les outils sur le `PATH` hérité ou dans le projet, puis réduit la concurrence selon les CPU et la mémoire disponibles. Un manifeste Compose demande aussi un contrôle du moteur et de ses permissions; les caches et données XDG des workers sont privés par vague. BrowserOS Neo est filtré vers le rôle testeur seulement lorsque son usage est requis et que son endpoint MCP a répondu à l'initialisation. Les Apps et autres MCP restent désactivés dans les profils autonomes. Les permission profiles sont une fonctionnalité Codex en évolution; après une mise à jour CLI, revoir le profil effectif et ses règles avant d'exploiter l'autonomie.
+Le proxy des commandes worker n'autorise que des registries/sources configurés (npm, PyPI, crates.io, Go, Maven/Gradle, NuGet, RubyGems, GitHub source et localhost QA). Un projet avec un registry privé doit ajouter explicitement son domaine aux `[permissions.neon-worker.network.domains]` du `CODEX_HOME` isolé, sans désactiver le proxy. Le pré-vol inspecte les manifestes et commandes de vérification, vérifie les outils sur le `PATH` hérité ou dans le projet, puis réduit la concurrence selon les cgroups CPU/mémoire imbriqués. Aucun worker n'est disponible sous 2 Gio de mémoire détectée. Un manifeste Compose demande aussi un contrôle du moteur et de ses permissions; les caches et données XDG des workers sont privés par vague. Avant la session, toutes les commandes de `verification_commands` sont exécutées dans une copie temporaire filtrée par `neon-doctor --qualify` et par le daemon; `bubblewrap` (bwrap) et la création d'un namespace réseau sans accès doivent être disponibles. L'environnement n'a ni secrets connus ni variables arbitraires de l'appelant, et le rapport privé inclut le HEAD, le hash de charte, les codes, les identifiants de test attendus et les extraits redigés.
+
+BrowserOS Neo est filtré vers le rôle testeur seulement lorsque son usage est requis. `NEON_BROWSEROS_MCP_URL` doit être une URL HTTP(S) loopback et identique à l'endpoint de la configuration MCP portable; le pré-vol ne se contente pas de sonder une URL distincte. Les lectures BrowserOS exigent l'onglet du job et une page active sur l'origine locale exacte. Cette garde n'isole pas le trafic réseau émis par le navigateur ou la page; pour l'isoler, utiliser un compte ou conteneur OS dédié avec sorties filtrées. Les Apps et autres MCP restent désactivés dans les profils autonomes. Les permission profiles sont une fonctionnalité Codex en évolution; après une mise à jour CLI, revoir le profil effectif et ses règles avant d'exploiter l'autonomie.

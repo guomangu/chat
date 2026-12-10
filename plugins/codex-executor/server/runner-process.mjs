@@ -194,6 +194,7 @@ export class RunnerProcess extends RunnerScopes {
           {
             allowedMcpServers: opts.enableBrowserOS === true && opts.secretProfile === 'tester' ? ['browseros-neo'] : [],
             browserOrigin: opts.enableBrowserOS === true && opts.secretProfile === 'tester' ? opts.browserOrigin : null,
+            browserEndpoint: opts.enableBrowserOS === true && opts.secretProfile === 'tester' ? opts.browserMcpEndpoint : null,
           },
         ),
       }),
@@ -220,7 +221,7 @@ export class RunnerProcess extends RunnerScopes {
         if(evt?.type==='item.completed'&&evt.item?.type==='command_execution'){
           job.commandSequence++;
           const output=String(evt.item.aggregated_output||'');
-          const archived=archiveAndSummarize(output,{cwd:opts.cwd,rootDir:PORTABLE_PATHS.portableRoot||opts.cwd,jobId,sequence:job.commandSequence,maxChars:Number(RUNTIME_CONFIG.CODEX_MAX_OUTPUT_CHARS||4000)});
+          const archived=archiveAndSummarize(output,{cwd:opts.cwd,rootDir:PORTABLE_PATHS.portableRoot||opts.cwd,jobId,sequence:job.commandSequence,maxChars:Number(RUNTIME_CONFIG.CODEX_MAX_OUTPUT_CHARS||4000),maxArchiveBytes:Number(RUNTIME_CONFIG.NEON_JOB_LOG_MAX_BYTES||500_000_000)});
           evt.item.aggregated_output=archived.output;
           if(archived.archived_path)evt.item.output_archive=archived.archived_path;
           const fingerprint=worktreeFingerprint(opts.cwd);

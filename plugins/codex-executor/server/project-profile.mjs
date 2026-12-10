@@ -7,36 +7,92 @@ const MEMORY_PER_WORKER = 2 * 1024 ** 3;
 const TOOL_NAME = /^[A-Za-z0-9._+-]{1,60}$/;
 
 function readJson(file) {
+  const value = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('manifest root must be a JSON object');
+  return value;
+}
+
+function decodeMountField(value) {
+  return value.replace(/\\(\d{3})/g, (_, octal) => String.fromCharCode(parseInt(octal, 8)));
+}
+
+function cgroupAncestors(controller) {
+  let membership = '';
+  let mount = null;
   try {
-    const value = JSON.parse(fs.readFileSync(file, 'utf8'));
-    return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
-  } catch { return {}; }
+    const records = fs.readFileSync('/proc/self/cgroup', 'utf8').split(/\r?\n/).filter(Boolean);
+    const record = records.find((line) => controller === 'unified' ? line.startsWith('0::') : line.split(':')[1]?.split(',').includes(controller));
+    if (!record) return [];
+    membership = controller === 'unified' ? record.slice(3) : record.split(':').slice(2).join(':');
+    const mounts = fs.readFileSync('/proc/self/mountinfo', 'utf8').split(/\r?\n/).filter(Boolean);
+    for (const line of mounts) {
+      const [left, right] = line.split(' - ');
+      if (!right) continue;
+      const fields = right.split(/\s+/);
+      const controllers = `${fields[0]} ${fields[2] || ''}`;
+      if (controller === 'unified' ? fields[0] !== 'cgroup2' : fields[0] !== 'cgroup' || !controllers.includes(controller)) continue;
+      const leftFields = left.split(/\s+/);
+      mount = { root: decodeMountField(leftFields[3] || '/'), point: decodeMountField(leftFields[4] || '/sys/fs/cgroup') };
+      break;
+    }
+  } catch { return []; }
+  if (!mount) return [];
+  const root = path.posix.normalize(mount.root);
+  const relative = path.posix.relative(root, path.posix.normalize(membership));
+  if (relative === '..' || relative.startsWith('../') || path.posix.isAbsolute(relative)) return [];
+  let current = path.resolve(mount.point, relative);
+  const boundary = path.resolve(mount.point);
+  const paths = [];
+  while (current === boundary || current.startsWith(boundary + path.sep)) {
+    paths.push(current);
+    if (current === boundary) break;
+    current = path.dirname(current);
+  }
+  return paths;
+}
+
+function readCgroupValues(files, parse) {
+  const values = [];
+  for (const file of files) {
+    try {
+      const value = parse(fs.readFileSync(file, 'utf8').trim());
+      if (Number.isFinite(value) && value > 0 && value < 2 ** 60) values.push(value);
+    } catch {}
+  }
+  return values;
 }
 
 function readMemoryLimit() {
-  for (const file of ['/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes']) {
-    try {
-      const value = fs.readFileSync(file, 'utf8').trim();
-      if (value && value !== 'max') {
-        const limit = Number(value);
-        if (Number.isFinite(limit) && limit > 0 && limit < 2 ** 60) return limit;
-      }
-    } catch {}
-  }
-  return os.totalmem();
+  const v2 = cgroupAncestors('unified').flatMap((dir) => [path.join(dir, 'memory.max')]);
+  const v1 = cgroupAncestors('memory').flatMap((dir) => [path.join(dir, 'memory.limit_in_bytes')]);
+  const limits = [
+    ...readCgroupValues(v2, (value) => value === 'max' ? NaN : Number(value)),
+    ...readCgroupValues(v1, Number),
+    ...readCgroupValues(['/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes'], (value) => value === 'max' ? NaN : Number(value)),
+  ];
+  return limits.length ? Math.min(...limits) : os.totalmem();
 }
 
 function readCpuQuota() {
-  try {
-    const [quota, period] = fs.readFileSync('/sys/fs/cgroup/cpu.max', 'utf8').trim().split(/\s+/).map(Number);
-    if (Number.isFinite(quota) && Number.isFinite(period) && quota > 0 && period > 0) return quota / period;
-  } catch {}
-  try {
-    const quota = Number(fs.readFileSync('/sys/fs/cgroup/cpu/cpu.cfs_quota_us', 'utf8').trim());
-    const period = Number(fs.readFileSync('/sys/fs/cgroup/cpu/cpu.cfs_period_us', 'utf8').trim());
-    if (Number.isFinite(quota) && Number.isFinite(period) && quota > 0 && period > 0) return quota / period;
-  } catch {}
-  return null;
+  const v2 = cgroupAncestors('unified').map((dir) => path.join(dir, 'cpu.max'));
+  const v1 = cgroupAncestors('cpu').map((dir) => [path.join(dir, 'cpu.cfs_quota_us'), path.join(dir, 'cpu.cfs_period_us')]);
+  const quotas = [];
+  for (const file of [...v2, '/sys/fs/cgroup/cpu.max']) {
+    try {
+      const [quotaText, periodText] = fs.readFileSync(file, 'utf8').trim().split(/\s+/);
+      if (quotaText === 'max') continue;
+      const quota = Number(quotaText); const period = Number(periodText);
+      if (Number.isFinite(quota) && Number.isFinite(period) && quota > 0 && period > 0) quotas.push(quota / period);
+    } catch {}
+  }
+  for (const [quotaFile, periodFile] of [...v1, ['/sys/fs/cgroup/cpu/cpu.cfs_quota_us', '/sys/fs/cgroup/cpu/cpu.cfs_period_us']]) {
+    try {
+      const quota = Number(fs.readFileSync(quotaFile, 'utf8').trim());
+      const period = Number(fs.readFileSync(periodFile, 'utf8').trim());
+      if (Number.isFinite(quota) && Number.isFinite(period) && quota > 0 && period > 0) quotas.push(quota / period);
+    } catch {}
+  }
+  return quotas.length ? Math.min(...quotas) : null;
 }
 
 function findExecutable(command, searchDirs = []) {
@@ -134,12 +190,14 @@ const IGNORED_PROJECT_DIRS = new Set([
 function discoverProjectFiles(projectDir, maxEntries = 30_000, maxDepth = 8) {
   const files = new Set();
   const directories = ['.'];
+  const errors = [];
   let entriesVisited = 0;
   let truncated = false;
   const walk = (absoluteDir, relativeDir, depth) => {
     if (depth > maxDepth || truncated) return;
     let entries;
-    try { entries = fs.readdirSync(absoluteDir, { withFileTypes: true }); } catch { return; }
+    try { entries = fs.readdirSync(absoluteDir, { withFileTypes: true }); }
+    catch (error) { errors.push({ path: relativeDir, code: error?.code || 'EIO' }); return; }
     for (const entry of entries) {
       entriesVisited++;
       if (entriesVisited > maxEntries) { truncated = true; break; }
@@ -154,14 +212,16 @@ function discoverProjectFiles(projectDir, maxEntries = 30_000, maxDepth = 8) {
     }
   };
   walk(projectDir, '.', 0);
-  return { files, directories, truncated };
+  return { files, directories, truncated, errors };
 }
 
 export function inspectProjectRequirements(projectDir, charter, scanOptions = {}) {
   const requirements = new Map();
   const manifests = new Set();
   const checks = [];
+  const scanErrors = [];
   const discovered = discoverProjectFiles(projectDir, scanOptions.maxEntries, scanOptions.maxDepth);
+  scanErrors.push(...discovered.errors);
   const files = discovered.files;
   const directories = discovered.directories;
   const requirementsByDirectory = new Map();
@@ -192,7 +252,9 @@ export function inspectProjectRequirements(projectDir, charter, scanOptions = {}
     if (!has(directory, 'package.json')) continue;
     const manifest = rel(directory, 'package.json');
     manifests.add(manifest);
-    const pkg = readJson(path.join(projectDir, manifest));
+    let pkg;
+    try { pkg = readJson(path.join(projectDir, manifest)); }
+    catch (error) { scanErrors.push({ path: manifest, code: 'INVALID_MANIFEST', message: error.message }); continue; }
     packageJsons.push(pkg);
     const declared = String(pkg.packageManager || '').split('@')[0];
     const detectedManager = ['npm', 'pnpm', 'yarn', 'bun'].includes(declared)
@@ -308,8 +370,9 @@ export function inspectProjectRequirements(projectDir, charter, scanOptions = {}
   const browserDependency = packageJsons.some((pkg) => ['dependencies', 'devDependencies'].some((section) =>
     Object.keys(pkg[section] || {}).some((name) => /^(?:@playwright\/test|playwright(?:-core)?|cypress|puppeteer(?:-core)?|selenium-webdriver)$/.test(name))));
   const browserDetected = browserManifest || browserDependency;
+  const browserToolRequired = (charter.environment?.required_tools || []).some((name) => /^(?:browser|browseros|playwright|cypress|selenium|puppeteer|webdriver)$/i.test(name));
   const browserRequired = charter.environment?.browser === 'required'
-    || (charter.environment?.browser !== 'disabled' && charter.environment?.browser !== 'required' && (browserIntent || browserDetected));
+    || (charter.environment?.browser !== 'disabled' && charter.environment?.browser !== 'required' && (browserIntent || browserDetected || browserToolRequired));
   const requiredNames = [...requirements.keys()].sort();
   const composeManifest = [...manifests].some((manifest) => /(?:^|\/)(?:compose\.ya?ml|docker-compose\.ya?ml)$/.test(manifest));
   const composeCommandNeeded = composeManifest || Object.values(charter.verification_commands || {}).some((command) => /\b(?:docker|podman)\s+compose\b/i.test(command));
@@ -325,8 +388,10 @@ export function inspectProjectRequirements(projectDir, charter, scanOptions = {}
     browser_origin: charter.environment?.browser_origin || null,
     browser_intent: browserIntent,
     browser_detected: browserDetected,
+    browser_tool_required: browserToolRequired,
     minimum_parallel_workers: Number(charter.environment?.min_parallel_workers || 1),
     scan_truncated: discovered.truncated,
+    scan_errors: scanErrors,
   };
 }
 
@@ -336,44 +401,62 @@ function runVersionProbe(binary, args, timeout = 5000) {
   return result.status === 0;
 }
 
-export function inspectContainerBackend(frameworkRoot, composeRequired, preferPodman = false) {
+function findRealExecutable(command, shimPath) {
+  const shim = (() => { try { return fs.realpathSync(shimPath); } catch { return path.resolve(shimPath); } })();
+  for (const dir of (process.env.PATH || '').split(path.delimiter).filter(Boolean)) {
+    const candidate = path.join(dir, command);
+    try {
+      const real = fs.realpathSync(candidate);
+      if (real !== shim && fs.statSync(real).isFile() && fs.accessSync(real, fs.constants.X_OK) === undefined) return real;
+    } catch {}
+  }
+  return null;
+}
+
+export function inspectContainerBackendDetails(frameworkRoot, composeRequired, preferPodman = false) {
   const frameworkBin = path.join(frameworkRoot, 'bin');
   const dockerShim = path.join(frameworkBin, 'docker');
-  const pathCandidates = (process.env.PATH || '').split(path.delimiter).map((dir) => path.join(dir, 'docker'));
-  const realDocker = pathCandidates.find((candidate) => {
-    try { return fs.realpathSync(candidate) !== fs.realpathSync(dockerShim) && fs.statSync(candidate).isFile(); } catch { return false; }
-  });
-  const podman = findExecutable('podman', [frameworkBin]);
+  const realDocker = findRealExecutable('docker', dockerShim);
+  const podman = findRealExecutable('podman', path.join(frameworkBin, 'podman'));
   const dockerReady = (binary) => Boolean(binary
     && runVersionProbe(binary, ['info', '--format', '{{.ServerVersion}}'], 8000)
     && (!composeRequired || runVersionProbe(binary, ['compose', 'version'])));
   const podmanReady = Boolean(podman
     && runVersionProbe(podman, ['info', '--format', 'json'], 8000)
     && (!composeRequired || runVersionProbe(podman, ['compose', 'version'])));
-  if (preferPodman) return podmanReady ? 'podman' : null;
-  if (realDocker && dockerReady(realDocker)) return 'docker';
-  if (podmanReady) return 'podman';
+  if (preferPodman) return podmanReady ? { backend: 'podman', binary: podman } : null;
+  if (realDocker && dockerReady(realDocker)) return { backend: 'docker', binary: realDocker };
+  if (podmanReady) return { backend: 'podman', binary: podman };
   return null;
+}
+
+export function inspectContainerBackend(frameworkRoot, composeRequired, preferPodman = false) {
+  return inspectContainerBackendDetails(frameworkRoot, composeRequired, preferPodman)?.backend || null;
 }
 
 export function inspectHostResources(configuredMax = 4) {
   const cpuCount = Math.max(1, Number(os.availableParallelism?.() || os.cpus().length || 1));
   const cpuQuota = readCpuQuota();
-  const effectiveCpuCount = cpuQuota === null ? cpuCount : Math.max(1, Math.min(cpuCount, Math.floor(cpuQuota)));
   const memoryLimitBytes = Math.min(os.totalmem(), readMemoryLimit());
-  const memoryWorkers = Math.max(1, Math.floor(memoryLimitBytes / MEMORY_PER_WORKER));
-  const effectiveMaxConcurrency = Math.max(1, Math.min(4, Number(configuredMax) || 1, effectiveCpuCount, memoryWorkers));
+  const capacity = calculateEffectiveConcurrency({ configuredMax, cpuCount, cpuQuota, memoryLimitBytes });
   return {
     platform: process.platform,
     architecture: process.arch,
     cpu_count: cpuCount,
     cpu_quota: cpuQuota,
-    effective_cpu_count: effectiveCpuCount,
+    effective_cpu_count: capacity.effective_cpu_count,
     memory_limit_bytes: memoryLimitBytes,
     configured_max_concurrency: Number(configuredMax) || 1,
-    effective_max_concurrency: effectiveMaxConcurrency,
+    effective_max_concurrency: capacity.effective_max_concurrency,
     warnings: memoryLimitBytes < MEMORY_PER_WORKER * 2 ? ['Host memory allows only a small worker batch; concurrency was capped.'] : [],
   };
+}
+
+export function calculateEffectiveConcurrency({ configuredMax = 4, cpuCount = 1, cpuQuota = null, memoryLimitBytes = os.totalmem() } = {}) {
+  const effectiveCpuCount = cpuQuota === null ? Math.max(1, Number(cpuCount) || 1) : Math.max(1, Math.min(Number(cpuCount) || 1, Math.floor(Number(cpuQuota) || 1)));
+  const memoryWorkers = Math.floor(memoryLimitBytes / MEMORY_PER_WORKER);
+  const effectiveMaxConcurrency = Math.max(0, Math.min(4, Number(configuredMax) || 1, effectiveCpuCount, memoryWorkers));
+  return { effective_cpu_count: effectiveCpuCount, effective_max_concurrency: effectiveMaxConcurrency };
 }
 
 export function inspectProjectProfile(projectDir, frameworkRoot, charter, configuredMax = 4) {
@@ -386,8 +469,11 @@ export function inspectProjectProfile(projectDir, frameworkRoot, charter, config
     reason,
   }));
   let containerBackend = null;
+  let containerBackendBin = null;
   if (profile.container_needed) {
-    containerBackend = inspectContainerBackend(frameworkRoot, profile.compose_command_needed, profile.requirements.some((item) => item.name === 'podman'));
+    const selected = inspectContainerBackendDetails(frameworkRoot, profile.compose_command_needed, profile.requirements.some((item) => item.name === 'podman'));
+    containerBackend = selected?.backend || null;
+    containerBackendBin = selected?.binary || null;
     if (containerBackend) {
       for (const item of toolChecks.filter((tool) => tool.name === 'docker' || tool.name === 'podman')) item.available = true;
       if (!toolChecks.some((tool) => tool.name === 'docker' || tool.name === 'podman')) {
@@ -406,5 +492,6 @@ export function inspectProjectProfile(projectDir, frameworkRoot, charter, config
     tools: toolChecks,
     missing_tools: missingTools.map(({ name, reason }) => ({ name, reason })),
     container_backend: containerBackend,
+    container_backend_bin: containerBackendBin,
   };
 }

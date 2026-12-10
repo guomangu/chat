@@ -12,11 +12,11 @@ import { validateOwnership, commitOwnedChanges, createIntegrationWorktree, final
 import { appendLearnings, auditAiDocs, selectRelevantDocs } from './doc-gardener.mjs';
 import { runIsolatedBatch, runWavePipelineImpl } from './wave-pipeline.mjs';
 import { CodexRunner } from './codex-runner.mjs';
-import { runFrameworkPreflight } from './preflight.mjs';
+import { buildQualificationSandboxArgs, runFrameworkPreflight } from './preflight.mjs';
 import { workerEnvironment } from './runner-utils.mjs';
 import { readAutonomyCharter } from './autonomy-charter.mjs';
-import { inspectContainerBackend, inspectProjectRequirements } from './project-profile.mjs';
-import { BROWSEROS_AUTONOMOUS_TOOLS, checkBrowserToolUse, normalizeLocalBrowserOrigin } from './browser-policy.mjs';
+import { calculateEffectiveConcurrency, inspectContainerBackend, inspectProjectRequirements } from './project-profile.mjs';
+import { BROWSEROS_AUTONOMOUS_TOOLS, checkBrowserToolUse, normalizeLocalBrowserEndpoint, normalizeLocalBrowserOrigin } from './browser-policy.mjs';
 import { pruneDeadWorkerCacheRoots } from './runner-process.mjs';
 import { PORTABLE_PATHS, resolveCodexHomeForProfile } from './runner-config.mjs';
 import { SENSITIVE_PATH_RULES } from './codex-profile-guard.mjs';
@@ -54,20 +54,28 @@ try {
 } finally { for(const [key,value] of Object.entries(priorScopedEnv))if(value===undefined)delete process.env[key];else process.env[key]=value; }
 assert.equal(normalizeLocalBrowserOrigin('http://localhost:3000/'),'http://localhost:3000');
 assert.equal(normalizeLocalBrowserOrigin('https://example.com'),null);
+assert.equal(normalizeLocalBrowserEndpoint('http://127.0.0.1:9200/mcp'),'http://127.0.0.1:9200/mcp');
+assert.equal(normalizeLocalBrowserEndpoint('https://example.com/mcp'),null);
 const browserState=path.join(tempRealDataDir,'browser-origin-state.json');
 const browserOrigin='http://127.0.0.1:3000';
 const browserTool=(name)=>`mcp__browseros-neo__${name}`;
-assert.equal(checkBrowserToolUse({toolName:browserTool('navigate'),toolInput:{url:browserOrigin+'/login'},expectedOrigin:browserOrigin}).allow,true);
-assert.equal(checkBrowserToolUse({toolName:browserTool('navigate'),toolInput:{url:'https://example.com'},expectedOrigin:browserOrigin}).allow,false);
-assert.equal(checkBrowserToolUse({toolName:browserTool('run'),toolInput:{script:'navigate external'},expectedOrigin:browserOrigin}).allow,false);
-assert.equal(checkBrowserToolUse({toolName:browserTool('tabs'),toolInput:{action:'list'},expectedOrigin:browserOrigin}).allow,false);
-assert.equal(checkBrowserToolUse({toolName:browserTool('tabs'),toolInput:{action:'new',url:browserOrigin+'/health'},expectedOrigin:browserOrigin}).allow,true);
-assert.equal(checkBrowserToolUse({toolName:browserTool('snapshot'),toolInput:{},expectedOrigin:browserOrigin,statePath:browserState}).allow,false);
-assert.equal(checkBrowserToolUse({toolName:browserTool('tabs'),toolInput:{action:'new',url:browserOrigin+'/health'},expectedOrigin:browserOrigin,statePath:browserState,event:'PostToolUse',toolResponse:{isError:false}}).allow,true);
-assert.equal(fs.readFileSync(browserState,'utf8').trim(),browserOrigin);
-assert.equal(checkBrowserToolUse({toolName:browserTool('snapshot'),toolInput:{},expectedOrigin:browserOrigin,statePath:browserState}).allow,true);
+const browserGuard=(args)=>checkBrowserToolUse({...args,expectedOrigin:browserOrigin,endpoint:'http://127.0.0.1:9200/mcp',statePath:browserState,verifyActiveTab:async()=>({allow:true,url:browserOrigin+'/health'})});
+assert.equal((await browserGuard({toolName:browserTool('navigate'),toolInput:{url:browserOrigin+'/login'}})).allow,false);
+assert.equal((await browserGuard({toolName:browserTool('navigate'),toolInput:{url:'https://example.com'}})).allow,false);
+assert.equal((await browserGuard({toolName:browserTool('run'),toolInput:{script:'navigate external'}})).allow,false);
+assert.equal((await browserGuard({toolName:browserTool('tabs'),toolInput:{action:'list'}})).allow,false);
+assert.equal((await browserGuard({toolName:browserTool('tabs'),toolInput:{action:'new',url:browserOrigin+'/health'}})).allow,true);
+assert.equal((await browserGuard({toolName:browserTool('snapshot'),toolInput:{tab_id:'tab-1'}})).allow,false);
+assert.equal((await browserGuard({toolName:browserTool('tabs'),toolInput:{action:'new',url:browserOrigin+'/health'},event:'PostToolUse',toolResponse:{structuredContent:{tab_id:'tab-1',url:browserOrigin+'/health'}}})).allow,true);
+assert.equal(JSON.parse(fs.readFileSync(browserState,'utf8')).tab_id,'tab-1');
+assert.equal((await browserGuard({toolName:browserTool('snapshot'),toolInput:{tab_id:'tab-1'}})).allow,true);
+assert.equal((await browserGuard({toolName:browserTool('snapshot'),toolInput:{tab_id:'tab-1'},event:'PostToolUse',toolResponse:{structuredContent:{tab_id:'tab-1',url:browserOrigin+'/health'}}})).allow,true);
+assert.equal((await browserGuard({toolName:browserTool('snapshot'),toolInput:{tab_id:'other'}})).allow,false);
+const redirectedBrowserGuard=(args)=>checkBrowserToolUse({...args,expectedOrigin:browserOrigin,endpoint:'http://127.0.0.1:9200/mcp',statePath:browserState,verifyActiveTab:async()=>({allow:false,reason:'redirected outside the chartered origin'})});
+assert.equal((await redirectedBrowserGuard({toolName:browserTool('snapshot'),toolInput:{tab_id:'tab-1'}})).allow,false);
+assert.equal(fs.existsSync(browserState),false,'A changed live page URL must invalidate the job tab binding.');
 const charterDir=path.join(tempRealDataDir,'charter-shape');fs.mkdirSync(charterDir,{recursive:true});
-const validCharter={version:1,objective:'Validate this project with autonomous workers.',acceptance_criteria:['The smoke check passes.'],verification_commands:{'The smoke check passes.':'node --version'},in_scope:['src'],out_of_scope:[],stopping_conditions:['Stop when the session budget is exhausted.'],environment:{required_tools:[],min_parallel_workers:1,browser:'auto'}};
+const validCharter={version:1,objective:'Validate this project with autonomous workers.',acceptance_criteria:['The smoke check passes.'],verification_commands:{'The smoke check passes.':'node --version'},verification_reviews:{'The smoke check passes.':{test_ids:['v20.0.0'],reviewed_by:'Runtime test author',reviewed_at:'2026-01-01T00:00:00Z',command_sha256:crypto.createHash('sha256').update('node --version').digest('hex')}},in_scope:['src'],out_of_scope:[],stopping_conditions:['Stop when the session budget is exhausted.'],environment:{required_tools:[],min_parallel_workers:1,browser:'auto'}};
 for(const required_tools of ['git',[7]]){
   fs.writeFileSync(path.join(charterDir,'AUTONOMY_CHARTER.json'),JSON.stringify({...validCharter,environment:{...validCharter.environment,required_tools}}));
   assert.throws(()=>readAutonomyCharter(charterDir),/required_tools must be an array/);
@@ -78,10 +86,28 @@ const scanProject=path.join(tempRealDataDir,'scanner-truncation');fs.mkdirSync(p
 fs.writeFileSync(path.join(scanProject,'src','nested','marker.txt'),'marker');
 const scanResult=inspectProjectRequirements(scanProject,{environment:{},acceptance_criteria:[],verification_commands:{}},{maxEntries:100,maxDepth:1});
 assert.equal(scanResult.scan_truncated,true);
+fs.mkdirSync(path.join(scanProject,'nested'),{recursive:true});
+fs.writeFileSync(path.join(scanProject,'nested','package.json'),'{invalid');
+const invalidManifest=inspectProjectRequirements(scanProject,{environment:{},acceptance_criteria:[],verification_commands:{}},{maxEntries:100,maxDepth:3});
+assert.ok(invalidManifest.scan_errors.some((item)=>item.path==='nested/package.json'&&item.code==='INVALID_MANIFEST'));
+assert.equal(calculateEffectiveConcurrency({configuredMax:4,cpuCount:8,memoryLimitBytes:1024**3}).effective_max_concurrency,0,'A host below the worker memory floor must expose zero workers.');
+const qualificationArgs=buildQualificationSandboxArgs('/tmp/neon-copy','/tmp/neon-home','/tmp/neon-tmp',{PATH:'/usr/bin',CI:'1'},'npm test');
+assert.ok(qualificationArgs.includes('--unshare-net'));
+assert.ok(qualificationArgs.includes('--tmpfs'));
+assert.ok(qualificationArgs.includes('/workspace'));
+const copySource=path.join(tempRealDataDir,'copy-source');const copyDestination=path.join(tempRealDataDir,'copy-destination');const externalData=path.join(tempRealDataDir,'copy-external');
+fs.mkdirSync(path.join(copySource,'src'),{recursive:true});fs.mkdirSync(path.join(copySource,'.codex'),{recursive:true});fs.mkdirSync(path.join(copySource,'.neon'),{recursive:true});fs.mkdirSync(externalData,{recursive:true});
+fs.writeFileSync(path.join(copySource,'src','app.js'),'source data\n');fs.writeFileSync(path.join(copySource,'.env'),'TOKEN=do-not-copy\n');fs.writeFileSync(path.join(copySource,'.codex','config.toml'),'model = "unsafe"\n');fs.writeFileSync(path.join(externalData,'outside.txt'),'outside\n');
+fs.symlinkSync(externalData,path.join(copySource,'external-link'));
+execFileSync(process.execPath,[path.join(PORTABLE_PATHS.portableRoot,'bin','neon-project-copy.mjs'),copySource,copyDestination,tempRealDataDir],{stdio:'ignore'});
+assert.equal(fs.readFileSync(path.join(copyDestination,'src','app.js'),'utf8'),'source data\n');
+assert.equal(fs.existsSync(path.join(copyDestination,'.env')),false);assert.equal(fs.existsSync(path.join(copyDestination,'.codex')),false);assert.equal(fs.existsSync(path.join(copyDestination,'external-link')),false);
+assert.equal(fs.readFileSync(path.join(copySource,'.env'),'utf8'),'TOKEN=do-not-copy\n','Copy preparation must preserve the source tree.');
 console.log('PASS 0h: BrowserOS origin guard, strict charter types and truncated project scans fail closed');
 const fakeFramework=path.join(tempRealDataDir,'container-framework');const fakeBin=path.join(tempRealDataDir,'container-tools');
 fs.mkdirSync(path.join(fakeFramework,'bin'),{recursive:true});fs.mkdirSync(fakeBin,{recursive:true});
 fs.copyFileSync(path.join(PORTABLE_PATHS.portableRoot,'bin','docker'),path.join(fakeFramework,'bin','docker'));
+fs.copyFileSync(path.join(PORTABLE_PATHS.portableRoot,'bin','podman'),path.join(fakeFramework,'bin','podman'));
 fs.writeFileSync(path.join(fakeBin,'docker'),'#!/bin/sh\nif [ "$1" = info ]; then [ "$DOCKER_ENGINE_UP" = yes ] && exit 0; exit 1; fi\nif [ "$1" = compose ]; then [ "$DOCKER_COMPOSE_UP" = yes ] && exit 0; exit 1; fi\necho docker\n');
 fs.writeFileSync(path.join(fakeBin,'podman'),'#!/bin/sh\nif [ "$1" = info ]; then [ "$PODMAN_ENGINE_UP" = yes ] && exit 0; exit 1; fi\nif [ "$1" = compose ]; then [ "$PODMAN_COMPOSE_UP" = yes ] && exit 0; exit 1; fi\necho podman\n');
 fs.chmodSync(path.join(fakeBin,'docker'),0o755);fs.chmodSync(path.join(fakeBin,'podman'),0o755);
@@ -96,14 +122,25 @@ try {
   assert.equal(inspectContainerBackend(fakeFramework,true,true),null,'An explicit Podman requirement must not pass on Docker alone.');
   process.env.DOCKER_ENGINE_UP='no';process.env.PODMAN_ENGINE_UP='no';
   assert.equal(inspectContainerBackend(fakeFramework,false),null,'A client version without a reachable engine must not pass preflight.');
-  const shimResult=spawnSync(path.join(PORTABLE_PATHS.portableRoot,'bin','docker'),['version'],{encoding:'utf8',env:{...process.env,PATH:fakeBin+path.delimiter+'/usr/bin:/bin',NEON_CONTAINER_BACKEND:'podman',PODMAN_ENGINE_UP:'yes'}});
+  const shimResult=spawnSync(path.join(fakeFramework,'bin','docker'),['version'],{encoding:'utf8',env:{...process.env,PATH:path.join(fakeFramework,'bin')+path.delimiter+fakeBin+path.delimiter+'/usr/bin:/bin',NEON_CONTAINER_BACKEND:'podman',PODMAN_ENGINE_UP:'yes'}});
   assert.equal(shimResult.status,0,shimResult.stderr);assert.match(shimResult.stdout,/podman/);
+  const podmanShimResult=spawnSync(path.join(fakeFramework,'bin','podman'),['version'],{encoding:'utf8',env:{...process.env,PATH:path.join(fakeFramework,'bin')+path.delimiter+fakeBin+path.delimiter+'/usr/bin:/bin',NEON_CONTAINER_BACKEND:'podman',PODMAN_ENGINE_UP:'yes'}});
+  assert.equal(podmanShimResult.status,0,podmanShimResult.stderr);assert.match(podmanShimResult.stdout,/podman/);
 } finally { for(const [key,value] of Object.entries(priorContainerProbe))if(value===undefined)delete process.env[key];else process.env[key]=value; }
 console.log('PASS 0i: container preflight and worker shim use one engine selection');
 const stateStore=new StateStore(path.join(tempRealDataDir,'state-test'));
 stateStore.transition('PREFLIGHT');stateStore.transition('ORCHESTRATOR_PLAN');stateStore.transition('WORKERS_RUNNING');
 stateStore.write({state:'WORKERS_RUNNING',jobs:{'job-a':{status:'running',heartbeat_at:new Date(0).toISOString()}}});
 assert.deepEqual(stateStore.staleJobs(1000,2000),['job-a']);
+const boundedState=new StateStore(path.join(tempRealDataDir,'bounded-state'),{maxJobs:100,maxEventBytes:1_000_000});
+const manyJobs=Object.fromEntries(Array.from({length:101},(_,index)=>['terminal-'+index,{status:'completed',finished_at:new Date(index).toISOString()}]));
+manyJobs.active={status:'running',heartbeat_at:new Date().toISOString()};
+boundedState.write({jobs:manyJobs});
+assert.equal(Object.keys(boundedState.read().jobs).length,100);
+assert.equal(boundedState.read().jobs.active.status,'running','State retention must preserve an active job.');
+fs.writeFileSync(boundedState.eventsPath,'x'.repeat(1_000_001));
+boundedState.transition('PREFLIGHT');
+assert.equal(fs.readdirSync(boundedState.dir).filter((name)=>/^events\.\d{4}-/.test(name)).length,1,'Oversized event logs must rotate into an archive.');
 const priorToken=process.env.GITHUB_TOKEN;process.env.GITHUB_TOKEN='ghp_runtime_test_secret';
 try { stateStore.transition('INTEGRATING',{reason:'failed token=ghp_runtime_test_secret'});assert.ok(!fs.readFileSync(stateStore.eventsPath,'utf8').includes('ghp_runtime_test_secret')); }
 finally { if(priorToken===undefined)delete process.env.GITHUB_TOKEN;else process.env.GITHUB_TOKEN=priorToken; }
@@ -152,14 +189,16 @@ const priorPortableCodexHome=PORTABLE_PATHS.portableCodexHome;
 PORTABLE_PATHS.portableCodexHome=preflightCodexHome;process.env.CODEX_HOME=preflightCodexHome;process.env.CODEX_BIN=preflightFakeCodex;
 const gitCommonDir=execFileSync('git',['rev-parse','--path-format=absolute','--git-common-dir'],{cwd:tempIsolationRepo,encoding:'utf8'}).trim();
 const testProfileDirs=[
-  ['neon-readonly',['codex-worker'],''],['neon-worker',[],''],['neon-worker',['browseros-neo'],browserOrigin],
-].map(([profile,servers,origin])=>{
-  const key=crypto.createHash('sha256').update([gitCommonDir,profile,servers.join(','),origin].join('\0')).digest('hex').slice(0,16);
+  ['neon-readonly',['codex-worker'],'',''],['neon-worker',[],'',''],['neon-worker',['browseros-neo'],browserOrigin,'http://127.0.0.1:9200/mcp'],
+].map(([profile,servers,origin,endpoint])=>{
+  const key=crypto.createHash('sha256').update([gitCommonDir,profile,servers.join(','),origin,endpoint].join('\0')).digest('hex').slice(0,16);
   return path.join(PORTABLE_PATHS.portableRoot,'.neon','codex-profiles',profile,key);
 });
 let preflight;
 try {
-  const browserProfileHome=resolveCodexHomeForProfile('neon-worker',tempIsolationRepo,{allowedMcpServers:['browseros-neo'],browserOrigin});
+  const browserEndpoint='http://127.0.0.1:9200/mcp';
+  const browserProfileHome=resolveCodexHomeForProfile('neon-worker',tempIsolationRepo,{allowedMcpServers:['browseros-neo'],browserOrigin,browserEndpoint});
+assert.throws(()=>resolveCodexHomeForProfile('neon-worker',tempIsolationRepo,{allowedMcpServers:['browseros-neo'],browserOrigin,browserEndpoint:'http://127.0.0.1:9201/mcp'}),/differs from the endpoint verified by preflight/);
   const browserProfileConfig=fs.readFileSync(path.join(browserProfileHome,'config.toml'),'utf8');
   assert.deepEqual(BROWSEROS_AUTONOMOUS_TOOLS,['navigate','snapshot','read','grep','tabs']);
   assert.match(browserProfileConfig,/enabled_tools = \["navigate","snapshot","read","grep","tabs"\]/);
@@ -178,6 +217,10 @@ finally {
   for(const profileDir of testProfileDirs)fs.rmSync(profileDir,{recursive:true,force:true});
 }
 assert.equal(preflight.ok,true);assert.equal(preflight.doc_curation_required,false);assert.deepEqual(preflight.codex.profiles_checked.map(({role})=>role),['orchestrator','worker','tester']);
+fs.mkdirSync(path.join(tempIsolationRepo,'.codex'),{recursive:true});
+fs.writeFileSync(path.join(tempIsolationRepo,'.codex','config.toml'),'model = "untrusted"\n');
+assert.throws(()=>runFrameworkPreflight(tempIsolationRepo,PORTABLE_PATHS.portableRoot),/.codex\/config.toml/);
+fs.rmSync(path.join(tempIsolationRepo,'.codex'),{recursive:true,force:true});
 fs.writeFileSync(path.join(tempIsolationRepo,'src','uncommitted.js'),'x');
 assert.throws(()=>runFrameworkPreflight(tempIsolationRepo,PORTABLE_PATHS.portableRoot),/Git tree must be clean/);
 fs.rmSync(path.join(tempIsolationRepo,'src','uncommitted.js'));

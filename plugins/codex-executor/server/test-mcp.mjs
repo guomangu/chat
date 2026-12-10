@@ -126,6 +126,10 @@ assert.equal(
   parseTesterVerdict({ status: 'COMPLETE', missing: [], summary: 'All green', evidence:[{criterion:'tests',command_executed:'npm test',exit_code:0,evidence_excerpt:'passed',verdict:'PASS'}],learnings:[] }, ['backend']).status,
   'COMPLETE'
 );
+const reviewed={tests:{test_ids:['auth.invalid-token.rejects'],reviewed_by:'QA reviewer',reviewed_at:'2026-01-01T00:00:00Z',command_sha256:'sha256'}};
+const reviewedEvidence={status:'COMPLETE',missing:[],summary:'Reviewed test passed',evidence:[{criterion:'tests',command_executed:'npm test',exit_code:0,evidence_excerpt:'1 passed',test_ids:['auth.invalid-token.rejects'],verdict:'PASS'}],learnings:[]};
+assert.equal(parseTesterVerdict(reviewedEvidence,['backend'],[{command:'npm test',exit_code:0,output_preview:'auth.invalid-token.rejects: 1 passed'}],['tests'],{tests:'npm test'},reviewed).status,'COMPLETE');
+assert.equal(parseTesterVerdict({...reviewedEvidence,evidence:[{...reviewedEvidence.evidence[0],test_ids:[]}]},['backend'],[{command:'npm test',exit_code:0,output_preview:'1 passed'}],['tests'],{tests:'npm test'},reviewed).status,'VETO');
 assert.equal(parseTesterVerdict({status:'COMPLETE',missing:[],summary:'No evidence',evidence:[],learnings:[]},['backend']).status,'VETO');
 assert.equal(parseTesterVerdict('not-json', ['backend']).status, 'VETO');
 console.log('PASS 0b: Unit tests for tester-output-schema & parseTesterVerdict');

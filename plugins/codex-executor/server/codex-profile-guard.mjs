@@ -166,6 +166,29 @@ export function configuredMcpServers(text) {
   return [...names];
 }
 
+export function configuredMcpServerUrl(text, serverName) {
+  let inServer = false;
+  let value = null;
+  for (const [index, raw] of String(text || '').split(/\r?\n/).entries()) {
+    const line = raw.trim();
+    const header = line.match(/^\[([^\]]+)\]\s*(?:#.*)?$/);
+    if (header) {
+      const mcp = header[1].match(/^mcp_servers\.("(?:\\.|[^"\\])*"|[^.]+)$/);
+      let name = null;
+      try { name = mcp ? (mcp[1].startsWith('"') ? decodeQuoted(mcp[1]) : mcp[1]) : null; } catch {}
+      inServer = name === serverName;
+      continue;
+    }
+    if (!inServer) continue;
+    const match = line.match(/^url\s*=\s*("(?:\\.|[^"\\])*")\s*(?:#.*)?$/);
+    if (!match) continue;
+    if (value !== null) throw new Error(`Duplicate url in [mcp_servers.${serverName}].`);
+    value = decodeQuoted(match[1]);
+    if (typeof value !== 'string' || !value || value.includes('\0')) throw new Error(`Invalid url in [mcp_servers.${serverName}] on line ${index + 1}.`);
+  }
+  return value;
+}
+
 export function mcpServerEnabled(text, serverName) {
   let inServer = false;
   for (const raw of String(text || '').split(/\r?\n/)) {

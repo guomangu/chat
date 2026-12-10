@@ -193,9 +193,13 @@ export function workerEnvironment(opts) {
   delete env.NEON_BROWSER_ALLOWED_ORIGIN;
   delete env.NEON_BROWSER_GUARD_STATE;
   delete env.NEON_CONTAINER_BACKEND;
+  delete env.NEON_CONTAINER_BACKEND_BIN;
+  delete env.NEON_BROWSEROS_MCP_URL;
   if (opts.codexHome) env.CODEX_HOME = opts.codexHome;
   if (opts.browserOrigin) env.NEON_BROWSER_ALLOWED_ORIGIN = String(opts.browserOrigin);
+  if (opts.browserMcpEndpoint && opts.browserOrigin) env.NEON_BROWSEROS_MCP_URL = String(opts.browserMcpEndpoint);
   if (opts.containerBackend === 'docker' || opts.containerBackend === 'podman') env.NEON_CONTAINER_BACKEND = opts.containerBackend;
+  if ((opts.containerBackend === 'docker' || opts.containerBackend === 'podman') && path.isAbsolute(String(opts.containerBackendBin || ''))) env.NEON_CONTAINER_BACKEND_BIN = String(opts.containerBackendBin);
   if (opts.cacheDir) {
     env.TMPDIR = path.join(opts.cacheDir, 'tmp');
     if (opts.browserOrigin) env.NEON_BROWSER_GUARD_STATE = path.join(opts.cacheDir, 'browser-origin.json');

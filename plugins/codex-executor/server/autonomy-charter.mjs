@@ -22,6 +22,24 @@ export function readAutonomyCharter(projectDir) {
     commands[criterion] = command.trim();
   }
   if (Object.keys(parsed.verification_commands).some((criterion) => !acceptance.includes(criterion)) || Object.keys(parsed.verification_commands).length !== acceptance.length) throw new Error('verification_commands must contain exactly one command for each acceptance criterion and no extra keys.');
+  if (!parsed.verification_reviews || typeof parsed.verification_reviews !== 'object' || Array.isArray(parsed.verification_reviews)) {
+    throw new Error('Each verification command needs a reviewer record with stable test_ids, reviewed_by, reviewed_at and a matching command_sha256.');
+  }
+  const reviews = {};
+  for (const criterion of acceptance) {
+    const review = parsed.verification_reviews[criterion];
+    if (!review || typeof review !== 'object' || Array.isArray(review)) throw new Error(`Missing verification review for acceptance criterion: ${criterion}`);
+    const testIds = Array.isArray(review.test_ids) ? [...new Set(review.test_ids.map((item) => typeof item === 'string' ? item.trim() : ''))] : [];
+    const reviewedBy = typeof review.reviewed_by === 'string' ? review.reviewed_by.trim() : '';
+    const reviewedAt = typeof review.reviewed_at === 'string' ? review.reviewed_at.trim() : '';
+    const commandSha256 = typeof review.command_sha256 === 'string' ? review.command_sha256.trim().toLowerCase() : '';
+    if (!testIds.length || testIds.length > 20 || testIds.some((item) => !item || item.length > 160 || !/^[A-Za-z0-9][A-Za-z0-9 ._:/#@+-]*$/.test(item))) throw new Error(`verification_reviews[${JSON.stringify(criterion)}].test_ids must list stable test identifiers or output markers.`);
+    if (reviewedBy.length < 2 || reviewedBy.length > 100 || !Number.isFinite(Date.parse(reviewedAt)) || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(reviewedAt)) throw new Error(`verification_reviews[${JSON.stringify(criterion)}] needs a reviewer name and an ISO UTC review timestamp.`);
+    const expectedHash = crypto.createHash('sha256').update(commands[criterion]).digest('hex');
+    if (commandSha256 !== expectedHash) throw new Error(`verification_reviews[${JSON.stringify(criterion)}].command_sha256 does not match the exact verification command.`);
+    reviews[criterion] = { test_ids: testIds, reviewed_by: reviewedBy, reviewed_at: reviewedAt, command_sha256: commandSha256 };
+  }
+  if (Object.keys(parsed.verification_reviews).some((criterion) => !acceptance.includes(criterion)) || Object.keys(parsed.verification_reviews).length !== acceptance.length) throw new Error('verification_reviews must contain exactly one reviewed record for each acceptance criterion.');
   const normalizeScope = (items) => [...new Set(items.map((x) => x.trim().replaceAll('\\', '/').replace(/\/+$/, '')).filter(Boolean))];
   const inScope = normalizeScope(parsed.in_scope);
   const outOfScope = normalizeScope(parsed.out_of_scope || []);
@@ -53,6 +71,7 @@ export function readAutonomyCharter(projectDir) {
     objective,
     acceptance_criteria: acceptance,
     verification_commands: commands,
+    verification_reviews: reviews,
     in_scope: inScope,
     out_of_scope: outOfScope,
     stopping_conditions: stopping,

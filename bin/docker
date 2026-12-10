@@ -18,6 +18,22 @@ find_real_docker() {
   IFS=$old_ifs
   return 1
 }
+find_real_podman() {
+  old_ifs=$IFS
+  IFS=:
+  for directory in $PATH; do
+    [ -n "$directory" ] || continue
+    candidate="$directory/podman"
+    [ -x "$candidate" ] || continue
+    resolved="$(readlink -f "$candidate" 2>/dev/null || printf '%s' "$candidate")"
+    [ "$resolved" = "$self" ] && continue
+    printf '%s\n' "$candidate"
+    IFS=$old_ifs
+    return 0
+  done
+  IFS=$old_ifs
+  return 1
+}
 
 case "${NEON_CONTAINER_BACKEND:-}" in
   docker)
@@ -25,8 +41,9 @@ case "${NEON_CONTAINER_BACKEND:-}" in
     exec "$candidate" "$@"
     ;;
   podman)
-    command -v podman >/dev/null 2>&1 || { echo "Preflight selected Podman, but the Podman CLI is no longer available." >&2; exit 127; }
-    exec podman "$@"
+    candidate="${NEON_CONTAINER_BACKEND_BIN:-}"
+    if [ -z "$candidate" ] || [ ! -x "$candidate" ]; then candidate="$(find_real_podman)" || { echo "Preflight selected Podman, but the real Podman CLI is no longer available." >&2; exit 127; }; fi
+    exec "$candidate" "$@"
     ;;
   '') ;;
   *) echo "Invalid NEON_CONTAINER_BACKEND selection." >&2; exit 127 ;;
@@ -40,12 +57,12 @@ if [ -n "$candidate" ] && { [ "$1" != "compose" ] || "$candidate" compose versio
 fi
 IFS=$old_ifs
 
-if command -v podman >/dev/null 2>&1; then
-  if [ "$1" = "compose" ] && ! podman compose version >/dev/null 2>&1; then
+if candidate="$(find_real_podman 2>/dev/null)"; then
+  if [ "$1" = "compose" ] && ! "$candidate" compose version >/dev/null 2>&1; then
     echo "Podman is installed but its Compose provider is unavailable." >&2
     exit 127
   fi
-  exec podman "$@"
+  exec "$candidate" "$@"
 fi
 
 echo "No Docker or Podman CLI is available on this host." >&2

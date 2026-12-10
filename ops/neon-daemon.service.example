@@ -2,8 +2,7 @@
 Description=Neon autonomous development controller
 After=network-online.target
 Wants=network-online.target
-StartLimitIntervalSec=300
-StartLimitBurst=5
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -11,7 +10,8 @@ Type=simple
 WorkingDirectory=/ABS/PATH/TO/FRAMEWORK
 ExecStart=/ABS/PATH/TO/FRAMEWORK/bin/neon-daemon --project=/ABS/PATH/TO/PROJECT
 Restart=on-failure
-RestartSec=10
+RestartSec=30
+RestartPreventExitStatus=78
 KillMode=control-group
 TimeoutStopSec=45
 UMask=0077

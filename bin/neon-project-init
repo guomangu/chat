@@ -10,6 +10,7 @@ source "$_PORTABLE_ROOT/env.sh"
 TARGET_DIR=""
 INIT_GIT=1
 PROJECT_NAME=""
+ISOLATED_TO=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --no-git) INIT_GIT=0 ;;
@@ -17,8 +18,12 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] || { echo "Erreur: --name requiert une valeur." >&2; exit 1; }
       PROJECT_NAME="$2"; shift ;;
     --name=*) PROJECT_NAME="${1#--name=}" ;;
+    --isolated-to)
+      [ "$#" -ge 2 ] || { echo "Erreur: --isolated-to requiert un chemin de destination." >&2; exit 1; }
+      ISOLATED_TO="$2"; shift ;;
+    --isolated-to=*) ISOLATED_TO="${1#--isolated-to=}" ;;
     -h|--help)
-      echo "Usage: neon-project-init [project_dir] [--name NAME] [--no-git]"; exit 0 ;;
+      echo "Usage: neon-project-init [project_dir] [--name NAME] [--no-git] [--isolated-to DESTINATION]"; exit 0 ;;
     -*) echo "Option inconnue: $1" >&2; exit 1 ;;
     *)
       if [ -z "$TARGET_DIR" ]; then TARGET_DIR="$1"; else echo "Argument inattendu: $1" >&2; exit 1; fi ;;
@@ -26,9 +31,17 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
-TARGET_DIR="${TARGET_DIR:-$(pwd)}"
-mkdir -p "$TARGET_DIR"
-TARGET_DIR="$(cd "$TARGET_DIR" && pwd)"
+if [ -n "$ISOLATED_TO" ]; then
+  [ -n "$TARGET_DIR" ] || { echo "Erreur: indiquer la source avant --isolated-to." >&2; exit 1; }
+  SOURCE_DIR="$(cd "$TARGET_DIR" && pwd)"
+  case "$ISOLATED_TO" in /*) DESTINATION="$ISOLATED_TO" ;; *) DESTINATION="$(pwd)/$ISOLATED_TO" ;; esac
+  node "$_PORTABLE_ROOT/bin/neon-project-copy.mjs" "$SOURCE_DIR" "$DESTINATION" "$_PORTABLE_ROOT"
+  TARGET_DIR="$(cd "$DESTINATION" && pwd)"
+else
+  TARGET_DIR="${TARGET_DIR:-$(pwd)}"
+  mkdir -p "$TARGET_DIR"
+  TARGET_DIR="$(cd "$TARGET_DIR" && pwd)"
+fi
 PROJECT_NAME="${PROJECT_NAME:-$(basename "$TARGET_DIR")}"
 
 if [ ! -f "$TARGET_DIR/AUTONOMY_CHARTER.json" ]; then
@@ -38,6 +51,7 @@ if [ ! -f "$TARGET_DIR/AUTONOMY_CHARTER.json" ]; then
   "objective": "",
   "acceptance_criteria": [],
   "verification_commands": {},
+  "verification_reviews": {},
   "in_scope": [],
   "out_of_scope": [],
   "environment": {
@@ -130,5 +144,20 @@ for f in ARCHITECTURE_MAP PITFALLS_AND_FIXES BEST_PRACTICES; do
   fi
 done
 touch "$AI_DOCS/.inbox/learnings.jsonl"
+
+if [ -n "$ISOLATED_TO" ]; then
+  touch "$TARGET_DIR/.gitignore"
+  for rule in '/.neon/' '/.codex/' '.env' '.env.*' '!.env.example' '.secrets/'; do
+    grep -Fxq "$rule" "$TARGET_DIR/.gitignore" || printf '%s\n' "$rule" >> "$TARGET_DIR/.gitignore"
+  done
+  if [ "$INIT_GIT" -eq 1 ]; then
+    if [ ! -e "$TARGET_DIR/.git" ]; then git -C "$TARGET_DIR" -c init.defaultBranch=main init -q; fi
+    git -C "$TARGET_DIR" add -A
+    if ! git -C "$TARGET_DIR" config user.name >/dev/null; then git -C "$TARGET_DIR" config user.name 'Neon Preparation'; fi
+    if ! git -C "$TARGET_DIR" config user.email >/dev/null; then git -C "$TARGET_DIR" config user.email 'neon-preparation@localhost'; fi
+    git -C "$TARGET_DIR" commit -qm 'Create isolated autonomous project baseline'
+    echo "[neon-project-init] Snapshot propre initialisé sur main; les changements de la source restent intacts"
+  fi
+fi
 
 echo "[neon-project-init] Projet prêt : $TARGET_DIR"

@@ -4,7 +4,8 @@ import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { readRuntimeConfig, writeRuntimeConfig } from './config-runtime.mjs';
-import { BROWSEROS_AUTONOMOUS_TOOLS, normalizeLocalBrowserOrigin } from './browser-policy.mjs';
+import { BROWSEROS_AUTONOMOUS_TOOLS, normalizeLocalBrowserEndpoint, normalizeLocalBrowserOrigin } from './browser-policy.mjs';
+import { configuredMcpServerUrl } from './codex-profile-guard.mjs';
 
 export const VALID_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
 export const VALID_SANDBOXES = new Set(['read-only', 'workspace-write', 'danger-full-access']);
@@ -133,6 +134,16 @@ export function resolveCodexHomeForProfile(profileName, cwd = null, options = {}
   if (allowedMcpServers.some((name) => !supportedMcpServers.has(name))) throw new Error('Unsupported MCP server in autonomous Codex profile.');
   const browserOrigin = allowedMcpServers.includes('browseros-neo') ? normalizeLocalBrowserOrigin(options.browserOrigin) : null;
   if (allowedMcpServers.includes('browseros-neo') && !browserOrigin) throw new Error('BrowserOS may only be exposed with an exact loopback browser_origin from the autonomy charter.');
+  const browserEndpoint = allowedMcpServers.includes('browseros-neo') ? normalizeLocalBrowserEndpoint(options.browserEndpoint) : null;
+  if (allowedMcpServers.includes('browseros-neo')) {
+    if (!browserEndpoint) throw new Error('BrowserOS may only be exposed when its MCP endpoint is explicitly bound by preflight.');
+    const sourceConfigPath = path.join(sourceHome || '', 'config.toml');
+    let sourceConfig = '';
+    try { sourceConfig = fs.readFileSync(sourceConfigPath, 'utf8'); } catch {}
+    if (normalizeLocalBrowserEndpoint(configuredMcpServerUrl(sourceConfig, 'browseros-neo')) !== browserEndpoint) {
+      throw new Error('BrowserOS profile endpoint differs from the endpoint verified by preflight.');
+    }
+  }
   if (!sourceHome || !portableRoot) {
     if (allowedMcpServers.length) throw new Error('Cannot isolate MCP servers without the portable CODEX_HOME.');
     return sourceHome || null;
@@ -143,7 +154,7 @@ export function resolveCodexHomeForProfile(profileName, cwd = null, options = {}
     if (result.status === 0 && result.stdout.trim()) gitCommonDir = path.resolve(cwd, result.stdout.trim());
   }
   const profileKey = crypto.createHash('sha256')
-    .update([gitCommonDir || path.resolve(cwd || portableRoot), profileName, allowedMcpServers.join(','), browserOrigin || ''].join('\0'))
+    .update([gitCommonDir || path.resolve(cwd || portableRoot), profileName, allowedMcpServers.join(','), browserOrigin || '', browserEndpoint || ''].join('\0'))
     .digest('hex').slice(0, 16);
   const targetHome = path.join(portableRoot, '.neon', 'codex-profiles', profileName, profileKey);
   fs.mkdirSync(targetHome, { recursive: true, mode: 0o700 });

@@ -206,6 +206,7 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
   }
   const charterCriteria = normalizeAcceptanceCriteria(sessionState.session_charter?.acceptance_criteria);
   const charterVerificationCommands = sessionState.session_charter?.verification_commands;
+  const charterVerificationReviews = sessionState.session_charter?.verification_reviews;
   const autonomousSession = sessionState.session_status === 'running' && Boolean(sessionState.session_project);
   if (autonomousSession) {
     if (!charterCriteria.length) {
@@ -215,6 +216,10 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
     if (!charterVerificationCommands || typeof charterVerificationCommands !== 'object' || Array.isArray(charterVerificationCommands) || charterCriteria.some((criterion) => typeof charterVerificationCommands[criterion] !== 'string' || !charterVerificationCommands[criterion].trim())) {
       orchestrationLock.release();
       throw new Error('Autonomous session state has no exact verification command for every locked charter criterion.');
+    }
+    if (!charterVerificationReviews || typeof charterVerificationReviews !== 'object' || Array.isArray(charterVerificationReviews) || charterCriteria.some((criterion) => !Array.isArray(charterVerificationReviews[criterion]?.test_ids) || !charterVerificationReviews[criterion].test_ids.length)) {
+      orchestrationLock.release();
+      throw new Error('Autonomous session state has no reviewed stable test identifier for every charter criterion.');
     }
     if (acceptanceCriteria.some((criterion) => !charterCriteria.includes(criterion))) {
       orchestrationLock.release();
@@ -361,7 +366,7 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
       }
       preflightResult=runFrameworkPreflight(cwd,path.resolve(runner.pluginRoot,'../..'));
       preflightResult.stale_worktree_recovery = staleWorktreeRecovery;
-      preflightResult.browser_startup = await ensureBrowserOS({ required: preflightResult.browser.required, configured: preflightResult.browser.configured, projectDir: cwd });
+      preflightResult.browser_startup = await ensureBrowserOS({ required: preflightResult.browser.required, configured: preflightResult.browser.configured, configuredEndpoint: preflightResult.browser.endpoint, projectDir: cwd });
       if (autonomousSession && runner.stateStore) {
         runner.stateStore.update((s) => ({
           ...s,
@@ -386,6 +391,8 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
       }
       normalizedParams.max_concurrency = effectiveConcurrency;
       normalizedParams.container_backend = preflightResult.project_profile.container_backend;
+      normalizedParams.container_backend_bin = preflightResult.project_profile.container_backend_bin;
+      normalizedParams.browser_mcp_endpoint = preflightResult.browser.endpoint;
       preflightResult.effective_concurrency = effectiveConcurrency;
       appendEvent({phase:'PREFLIGHT',message:'Preflight passed; free disk ' + Math.floor(preflightResult.free_bytes/1024**3) + ' GiB; concurrency ' + effectiveConcurrency});
       setFsm('ORCHESTRATOR_PLAN', { reason:'preflight_passed' });
@@ -398,7 +405,7 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
       if (autonomousSession && !runner.stateStore.read().session_started_at) {
         runner.stateStore.update((s) => ({ ...s, session_started_at: new Date().toISOString(), session_started_reason: 'worker_dispatch' }));
       }
-      let isolated=await runIsolatedBatch(runner,integrationCwd,worktreesDir,jobId,normalizedTasks,{...params,container_backend:preflightResult.project_profile.container_backend,max_concurrency:effectiveConcurrency,session_mode:'fresh',parent_job_id:jobId},onProgress);
+      let isolated=await runIsolatedBatch(runner,integrationCwd,worktreesDir,jobId,normalizedTasks,{...params,container_backend:preflightResult.project_profile.container_backend,container_backend_bin:preflightResult.project_profile.container_backend_bin,browser_mcp_endpoint:preflightResult.browser.endpoint,max_concurrency:effectiveConcurrency,session_mode:'fresh',parent_job_id:jobId},onProgress);
       assertSessionCharterCurrent();
       let currentBatch=isolated.batch;
       for (const r of currentBatch.results) recordReport(r.report);
@@ -416,6 +423,7 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
         const testerPrompt = [buildTesterTask({
           acceptanceCriteria,
           verificationCommands: finalCharterVerification ? charterVerificationCommands : null,
+          verificationReviews: finalCharterVerification ? charterVerificationReviews : null,
           round,
           workerResults: currentBatch.results,
           workerLanes,
@@ -450,7 +458,9 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
                 secret_profile: 'tester',
                 enableBrowserOS: preflightResult.browser.required,
                 browser_origin: preflightResult.browser.origin,
+                browser_mcp_endpoint: preflightResult.browser.endpoint,
                 container_backend: preflightResult.project_profile.container_backend,
+                container_backend_bin: preflightResult.project_profile.container_backend_bin,
                 strict_guard: true,
                 parent_job_id: jobId,
                 async: false,
@@ -467,7 +477,7 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
           }
           const verdictPayload = testerReport.structured_output ??
             (typeof testerReport.worker_ack?.raw === 'string' ? testerReport.worker_ack.raw : testerReport.last_agent_message || '');
-          finalVerdict = parseTesterVerdict(verdictPayload, workerLanes, testerReport.observed_evidence?.commands_executed || [], acceptanceCriteria, finalCharterVerification ? charterVerificationCommands : null);
+          finalVerdict = parseTesterVerdict(verdictPayload, workerLanes, testerReport.observed_evidence?.commands_executed || [], acceptanceCriteria, finalCharterVerification ? charterVerificationCommands : null, finalCharterVerification ? charterVerificationReviews : null);
           const recoveryReason = attempt === 0 && !pipelineJob.cancelled
             ? testerRecoveryReason(testerReport, verdictPayload, finalVerdict, preflightResult.browser.required)
             : null;
@@ -535,7 +545,7 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
           message: `Resuming ${followUpTasks.length} worker lane(s): ${followUpTasks.map((t) => t.lane).join(', ')}`,
         });
         setFsm('WORKERS_RUNNING',{reason:'bounded_fix_workers_started'});
-        isolated=await runIsolatedBatch(runner,integrationCwd,worktreesDir,`${jobId}-fix-${round+1}`,followUpTasks,{...params,container_backend:preflightResult.project_profile.container_backend,max_concurrency:effectiveConcurrency,session_mode:'fresh',parent_job_id:jobId},onProgress);
+        isolated=await runIsolatedBatch(runner,integrationCwd,worktreesDir,`${jobId}-fix-${round+1}`,followUpTasks,{...params,container_backend:preflightResult.project_profile.container_backend,container_backend_bin:preflightResult.project_profile.container_backend_bin,browser_mcp_endpoint:preflightResult.browser.endpoint,max_concurrency:effectiveConcurrency,session_mode:'fresh',parent_job_id:jobId},onProgress);
         currentBatch=isolated.batch;
         for (const r of currentBatch.results) recordReport(r.report);
         setFsm('INTEGRATING', { reason:'fix_workers_finished' });

@@ -10,11 +10,12 @@ let event;
 try { event = JSON.parse(input); }
 catch { event = null; }
 
-const decision = event && checkBrowserToolUse({
+const decision = event && await checkBrowserToolUse({
   toolName: event.tool_name,
   toolInput: event.tool_input,
   toolResponse: event.tool_response,
   expectedOrigin: process.env.NEON_BROWSER_ALLOWED_ORIGIN,
+  endpoint: process.env.NEON_BROWSEROS_MCP_URL,
   statePath: process.env.NEON_BROWSER_GUARD_STATE,
   event: event.hook_event_name,
 });

@@ -12,11 +12,12 @@ import { redactSecrets } from '../plugins/codex-executor/server/process-exec.mjs
 import { killProcessTree } from '../plugins/codex-executor/server/runner-utils.mjs';
 import { captureProcessIdentity, processIdentityMatches, processIsAlive } from '../plugins/codex-executor/server/process-identity.mjs';
 import { configuredMcpServers, validateCodexPermissionProfiles } from '../plugins/codex-executor/server/codex-profile-guard.mjs';
-import { ensureBrowserOS, runFrameworkPreflight } from '../plugins/codex-executor/server/preflight.mjs';
+import { inspectProjectAdmissibility, runFrameworkPreflight, runProjectQualification } from '../plugins/codex-executor/server/preflight.mjs';
 
 const root = PORTABLE_PATHS.portableRoot || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const argv = process.argv.slice(2);
 const option = (name) => argv.find((v) => v.startsWith(`${name}=`))?.slice(name.length + 1);
+const startupAbort = (message) => { console.error(String(message)); process.exit(78); };
 const once = argv.includes('--once');
 const reset = argv.includes('--reset-session');
 const help = argv.includes('--help') || argv.includes('-h');
@@ -25,28 +26,32 @@ if (help) {
   process.exit(0);
 }
 const projectArg = option('--project') || process.cwd();
-if (!path.isAbsolute(projectArg)) throw new Error('--project must be an absolute path.');
-const project = fs.realpathSync(projectArg);
-if (!fs.statSync(project).isDirectory()) throw new Error('Project path must be a directory.');
+if (!path.isAbsolute(projectArg)) startupAbort('--project must be an absolute path.');
+let project;
+try { project = fs.realpathSync(projectArg); }
+catch (error) { startupAbort('Project path could not be resolved: ' + error.message); }
+if (!fs.statSync(project).isDirectory()) startupAbort('Project path must be a directory.');
+try { inspectProjectAdmissibility(project); }
+catch (error) { startupAbort(error.message); }
 function readCharter() {
   return readAutonomyCharter(project);
 }
-let charterState = readCharter();
+let charterState;
+try { charterState = readCharter(); }
+catch (error) { startupAbort(error.message); }
 const codexBin = process.env.CODEX_BIN || PORTABLE_PATHS.portableCodexBin;
-if (!codexBin || !fs.existsSync(codexBin)) throw new Error('Codex CLI is missing. Run install.sh first.');
+if (!codexBin || !fs.existsSync(codexBin)) startupAbort('Codex CLI is missing. Run install.sh first.');
 const codexHome = PORTABLE_PATHS.portableCodexHome || process.env.CODEX_HOME;
 const codexConfigPath = codexHome ? path.join(codexHome, 'config.toml') : null;
 const codexConfig = codexConfigPath && fs.existsSync(codexConfigPath) ? fs.readFileSync(codexConfigPath, 'utf8') : '';
 try { validateCodexPermissionProfiles(codexConfig); }
-catch (error) { throw new Error(`Codex autonomous security profile validation failed: ${error.message} Run ./install.sh --sync-config, then review the generated config.`); }
-const projectCodexConfig = path.join(project, '.codex', 'config.toml');
-if (fs.existsSync(projectCodexConfig)) throw new Error('Autonomous mode refuses project-local .codex/config.toml because it can override the runtime security profile. Move needed settings to the isolated framework config or remove this file.');
+catch (error) { startupAbort(`Codex autonomous security profile validation failed: ${error.message} Run ./install.sh --sync-config, then review the generated config.`); }
 const configuredMcpNames = configuredMcpServers(codexConfig);
-if (!configuredMcpNames.includes('codex-worker')) throw new Error('The codex-worker MCP server is missing from the isolated Codex configuration. Run ./install.sh --sync-config.');
+if (!configuredMcpNames.includes('codex-worker')) startupAbort('The codex-worker MCP server is missing from the isolated Codex configuration. Run ./install.sh --sync-config.');
 const orchestratorCodexHome = resolveCodexHomeForProfile('neon-readonly', project, { allowedMcpServers: ['codex-worker'] });
 
 const stateDir = path.join(root, '.neon');
-const stateStore = new StateStore(stateDir);
+const stateStore = new StateStore(stateDir, { maxJobs: RUNTIME_CONFIG.NEON_STATE_MAX_JOBS, maxEventBytes: RUNTIME_CONFIG.NEON_EVENT_LOG_MAX_BYTES });
 const projectKey = crypto.createHash('sha256').update(project).digest('hex').slice(0, 16);
 const sessionLock = tryAcquireFileLock(path.join(stateDir, 'daemon.lock'), { project, role: 'autonomous-orchestrator' });
 if (!sessionLock.acquired) throw new Error(`An autonomous session already holds the framework lock (pid=${sessionLock.owner?.pid || 'unknown'}).`);
@@ -94,6 +99,8 @@ let charterWatchTimer = null;
 let runSerial = 0;
 const nowIso = () => new Date().toISOString();
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const failureClass = (message) => /browseros neo.*(?:offline|did not expose|startup timeout)|less than 1 gib free|cannot inspect .*volume free space|compose provider.*unavailable|reachable engine/i.test(String(message)) ? 'transient' : 'intervention';
+const orchestratorFailureClass = (message) => /(?:login status|authentication|unauthorized|permission denied|strict-config|missing.*codex|config(?:uration)? is invalid|ENOENT)/i.test(String(message)) ? 'intervention' : 'transient';
 
 function setState(patch) {
   return stateStore.update((s) => ({ ...s, ...patch, session_project: project }));
@@ -305,7 +312,23 @@ async function runOrchestrator(state) {
     setState({ orchestrator_pid: child.pid || null, orchestrator_process_group: process.platform === 'win32' ? null : child.pid || null, orchestrator_process_identity: captureProcessIdentity(child.pid) });
     child.stdout.on('data', (b) => appendLog(logFile, b.toString()));
     child.stderr.on('data', (b) => { const chunk = redactSecrets(b.toString()); stderrTail = `${stderrTail}${chunk}`.slice(-4000); appendLog(logFile, b.toString()); });
-    child.on('error', (err) => { if (charterWatchTimer) clearInterval(charterWatchTimer); charterWatchTimer = null; setState({ orchestrator_status: 'failed', orchestrator_pid: null, orchestrator_process_group: null, orchestrator_process_identity: null, orchestrator_error: err.message, orchestrator_finished_at: nowIso() }); child = null; resolve(); });
+    child.on('error', (err) => {
+      if (charterWatchTimer) clearInterval(charterWatchTimer);
+      charterWatchTimer = null;
+      const current = stateStore.read();
+      const message = redactSecrets(err.message);
+      const classification = orchestratorFailureClass(message);
+      const failureStreak = Number(current.orchestrator_failure_streak || 0) + 1;
+      const requiresIntervention = classification === 'intervention' || failureStreak >= 8;
+      setState({
+        orchestrator_status: 'failed', orchestrator_pid: null, orchestrator_process_group: null, orchestrator_process_identity: null,
+        orchestrator_error: message, orchestrator_finished_at: nowIso(), orchestrator_failure_streak: failureStreak,
+        orchestrator_failure_class: classification, intervention_required: requiresIntervention,
+        ...(requiresIntervention ? { state: 'HALTED_ERROR', session_status: 'blocked', halt_reason: 'orchestrator_intervention_required', blocked_at: nowIso(), orchestrator_decision: 'blocked', orchestrator_blocker: message, orchestrator_prerequisite: 'Repair the executable or service issue shown in the daemon log.', orchestrator_resume_condition: 'Review the failure and reset the bounded session explicitly after repair.', orchestrator_blocker_evidence: message } : {}),
+      });
+      child = null;
+      resolve();
+    });
     child.on('close', (code, signal) => {
       clearTimeout(runTimer); runTimer = null; if (charterWatchTimer) clearInterval(charterWatchTimer); charterWatchTimer = null; child = null;
       let output = '';
@@ -318,12 +341,26 @@ async function runOrchestrator(state) {
         let report = null;
         try { report = JSON.parse(output.trim()); } catch {}
         const valid = report && ['continue', 'blocked'].includes(report.decision) && typeof report.summary === 'string' && report.summary.trim() && typeof report.blocker === 'string' && report.blocker.trim() && typeof report.prerequisite === 'string' && report.prerequisite.trim() && typeof report.resume_condition === 'string' && report.resume_condition.trim() && typeof report.evidence === 'string' && report.evidence.trim() && report.summary.length <= 1200 && report.blocker.length <= 600 && report.prerequisite.length <= 600 && report.resume_condition.length <= 600 && report.evidence.length <= 1200;
-        if (!valid) setState({ ...patch, state: 'HALTED_ERROR', session_status: 'blocked', halt_reason: 'invalid_orchestrator_report', blocked_at: nowIso(), orchestrator_decision: 'blocked', orchestrator_blocker: 'The orchestrator report did not match its required output contract.', orchestrator_prerequisite: 'Repair the output schema or orchestrator runtime.', orchestrator_resume_condition: 'Review the run log and explicitly reset the bounded session after repair.', orchestrator_blocker_evidence: redactSecrets(output.slice(-1200)), orchestrator_failure_streak: 0 });
-        else if (report.decision === 'blocked') setState({ ...patch, state: 'HALTED_ERROR', session_status: 'blocked', halt_reason: 'orchestrator_blocked', blocked_at: nowIso(), orchestrator_decision: 'blocked', orchestrator_blocker: redactSecrets(report.blocker), orchestrator_prerequisite: redactSecrets(report.prerequisite), orchestrator_resume_condition: redactSecrets(report.resume_condition), orchestrator_blocker_evidence: redactSecrets(report.evidence), orchestrator_failure_streak: 0 });
+        if (!valid) setState({ ...patch, state: 'HALTED_ERROR', session_status: 'blocked', halt_reason: 'invalid_orchestrator_report', blocked_at: nowIso(), orchestrator_decision: 'blocked', orchestrator_blocker: 'The orchestrator report did not match its required output contract.', orchestrator_prerequisite: 'Repair the output schema or orchestrator runtime.', orchestrator_resume_condition: 'Review the run log and explicitly reset the bounded session after repair.', orchestrator_blocker_evidence: redactSecrets(output.slice(-1200)), orchestrator_failure_streak: 0, intervention_required: true });
+        else if (report.decision === 'blocked') setState({ ...patch, state: 'HALTED_ERROR', session_status: 'blocked', halt_reason: 'orchestrator_blocked', blocked_at: nowIso(), orchestrator_decision: 'blocked', orchestrator_blocker: redactSecrets(report.blocker), orchestrator_prerequisite: redactSecrets(report.prerequisite), orchestrator_resume_condition: redactSecrets(report.resume_condition), orchestrator_blocker_evidence: redactSecrets(report.evidence), orchestrator_failure_streak: 0, intervention_required: true });
         else setState({ ...patch, orchestrator_decision: 'continue', orchestrator_summary: redactSecrets(report.summary), orchestrator_failure_streak: 0 });
       } else if (code !== 0 && !stop) {
         const failureStreak = Number(live.orchestrator_failure_streak || 0) + 1;
-        setState({ ...patch, orchestrator_failure_streak: failureStreak, ...(failureStreak >= 3 ? { state: 'HALTED_ERROR', session_status: 'blocked', halt_reason: 'repeated_orchestrator_failure', blocked_at: nowIso(), orchestrator_decision: 'blocked', orchestrator_blocker: patch.orchestrator_error, orchestrator_prerequisite: 'Restore the Codex CLI/service or repair the runtime configuration.', orchestrator_resume_condition: 'Review the failure logs, then explicitly reset the bounded session.', orchestrator_blocker_evidence: redactSecrets(patch.orchestrator_error) } : {}) });
+        const classification = orchestratorFailureClass(patch.orchestrator_error);
+        const requiresIntervention = classification === 'intervention' || failureStreak >= 8;
+        setState({
+          ...patch,
+          orchestrator_failure_streak: failureStreak,
+          orchestrator_failure_class: classification,
+          intervention_required: requiresIntervention,
+          ...(requiresIntervention ? {
+            state: 'HALTED_ERROR', session_status: 'blocked', halt_reason: classification === 'intervention' ? 'orchestrator_intervention_required' : 'persistent_transient_failure', blocked_at: nowIso(), orchestrator_decision: 'blocked',
+            orchestrator_blocker: patch.orchestrator_error,
+            orchestrator_prerequisite: classification === 'intervention' ? 'Repair the listed Codex permission, configuration, executable or authentication issue.' : 'Restore the Codex service or network after repeated timed retries.',
+            orchestrator_resume_condition: 'Review the failure logs and explicitly reset the bounded session after the cause is resolved.',
+            orchestrator_blocker_evidence: redactSecrets(patch.orchestrator_error),
+          } : {}),
+        });
       } else setState({ ...patch, orchestrator_failure_streak: 0 });
       resolve();
     });
@@ -403,35 +440,54 @@ async function main() {
   }
 
   if (stateStore.read().session_status === 'running') {
-    try {
-      const preflight = runFrameworkPreflight(project, root);
-      const browser = await ensureBrowserOS({
-        required: preflight.browser.required,
-        configured: preflight.browser.configured,
-        projectDir: project,
-      });
-      stateStore.update((s) => ({
-        ...s,
-        preflight_status: 'ready',
-        preflight_checked_at: nowIso(),
-        preflight_error: null,
-        preflight_profile: {
-          host: preflight.project_profile.host,
-          project: preflight.project_profile.project,
-          tools: preflight.project_profile.tools,
-          container_backend: preflight.project_profile.container_backend,
-          codex_profiles: preflight.codex.profiles_checked,
-          browser,
-        },
-      }));
-    } catch (error) {
-      stateStore.update((s) => ({
-        ...s,
-        preflight_status: 'failed',
-        preflight_checked_at: nowIso(),
-        preflight_error: redactSecrets(error instanceof Error ? error.message : String(error)),
-      }));
-      throw error;
+    let attempts = 0;
+    while (!stop) {
+      try {
+        const preflight = runFrameworkPreflight(project, root);
+        const qualification = await runProjectQualification(project, root);
+        stateStore.update((s) => ({
+          ...s,
+          preflight_status: 'ready',
+          preflight_checked_at: nowIso(),
+          preflight_error: null,
+          preflight_failure_class: null,
+          preflight_retry_at: null,
+          preflight_qualification: qualification,
+          intervention_required: false,
+          preflight_profile: {
+            host: preflight.project_profile.host,
+            project: preflight.project_profile.project,
+            tools: preflight.project_profile.tools,
+            container_backend: preflight.project_profile.container_backend,
+            container_backend_bin: preflight.project_profile.container_backend_bin,
+            codex_profiles: preflight.codex.profiles_checked,
+            framework_free_bytes: preflight.framework_free_bytes,
+            browser: qualification.browser,
+          },
+        }));
+        break;
+      } catch (error) {
+        const message = redactSecrets(error instanceof Error ? error.message : String(error));
+        const classification = failureClass(message);
+        const patch = {
+          preflight_status: classification === 'transient' ? 'retrying' : 'intervention_required',
+          preflight_checked_at: nowIso(), preflight_error: message,
+          preflight_failure_class: classification,
+          intervention_required: classification === 'intervention',
+        };
+        if (classification === 'intervention') {
+          stateStore.update((s) => ({ ...s, ...patch }));
+          const fatal = new Error(`Autonomous startup requires operator intervention: ${message}`);
+          fatal.exitCode = 78;
+          throw fatal;
+        }
+        attempts++;
+        const retryMs = Math.min(retryMaxMs, retryBaseMs * (2 ** Math.min(attempts - 1, 10)));
+        patch.preflight_retry_at = new Date(Date.now() + retryMs).toISOString();
+        stateStore.update((s) => ({ ...s, ...patch }));
+        console.error(JSON.stringify({ status: 'PREFLIGHT_RETRY', classification, attempt: attempts, retry_in_sec: Math.ceil(retryMs / 1000), error: message }));
+        await delay(retryMs);
+      }
     }
   }
 
@@ -512,6 +568,7 @@ async function main() {
 process.on('SIGINT', () => { stop = true; interruptActiveJobs('controller_stopped'); if (child) killProcessTree(child.pid); });
 process.on('SIGTERM', () => { stop = true; interruptActiveJobs('controller_stopped'); if (child) killProcessTree(child.pid); });
 try { await main(); }
+catch (error) { console.error(redactSecrets(error instanceof Error ? error.message : String(error))); process.exitCode = Number(error?.exitCode) || 1; }
 finally {
   if (runTimer) clearTimeout(runTimer);
   if (charterWatchTimer) clearInterval(charterWatchTimer);

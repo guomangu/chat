@@ -11,11 +11,17 @@ Scénarios automatisés dans `plugins/codex-executor/server/test-mcp.mjs`:
 - FSM atomique, recovery après crash, leases TTL;
 - collecteur parallèle de learnings, lint doc et sélection ciblée.
 - pré-vol du framework (config, disque, Git, processus des ports et doc-gardener), superviseur `--watch`, attente sans job.
-- filtrage BrowserOS par origine, génération du profil/hooks limités, scans incomplets, sélection du moteur Docker/Podman et récupération des worktrees/caches après interruption.
+- filtrage BrowserOS par origine et endpoint MCP, génération du profil/hooks limités, liaison au tab-id du job et invalidation quand la page active sort de l'origine;
+- vérificateurs de charte avec reviews/IDs, rejet d'un manifeste JSON invalide, et calcul de capacité nulle sous 2 Gio;
+- routage Podman avec `framework/bin` en tête du `PATH`, sélection du moteur Docker/Podman et récupération des worktrees/caches après interruption;
+- rétention plafonnée des logs/événements/jobs, refus d'une configuration `.codex` locale et copie préparatoire filtrée qui exclut `.env`, `.codex` et un symlink externe tout en laissant la source intacte;
+- construction des arguments du sandbox de qualification (workspace jetable, `/tmp` isolé et `--unshare-net`). La suite n'exécute pas la qualification Bubblewrap de bout en bout; la validation d'exécution requiert `bwrap` et un projet préparé.
 
 ## Dernière campagne exécutée
 
 Le 10 décembre 2026, `node server/test-mcp.mjs --unit` a réussi depuis `plugins/codex-executor` : tests unitaires du runtime et protocole MCP hors ligne, y compris les nouveaux contrôles BrowserOS, conteneurs et reprise. Les scénarios Codex réels ont été ignorés par `--unit`; l’état de cet hôte indiquait `auth=false` et aucun endpoint BrowserOS configuré. Le smoke des trois rôles et des commandes du projet cible n’a donc pas été exécuté ici.
+
+Cette campagne précède l'audit résiduel. Les cas de régression ajoutés en réponse à cet audit ne sont pas exécutés dans cette modification. La qualification et le smoke BrowserOS dépendent aussi de `bwrap`, d'un projet préparé et, selon la charte, d'un endpoint BrowserOS disponible.
 
 ## Contrôles supplémentaires requis pour le mode autonome
 
@@ -44,6 +50,12 @@ La suite doit couvrir, avant activation en environnement réel :
 - au drainage, seuls les jobs du pipeline déjà lancé et sa voie testeur désignée peuvent finir; les voies worker/follow-up et les pipelines autonomes sont refusés;
 - le schéma d'orchestrateur rejette les rapports sans évidence, blocage, prérequis ou condition de reprise non vides.
 - une commande substituée comme `echo` ne peut pas remplacer la commande déclarée pour un critère; le runtime exige la commande exacte, son code zéro et un extrait réellement observé, et la vague finale couvre exactement les critères verrouillés. Cela ne juge pas la pertinence sémantique de la commande si la charte elle-même choisit un vérificateur inadéquat.
+- chaque critère a une revue explicite de sa commande, avec SHA-256 et IDs stables présents dans la sortie de qualification et de QA; un ID absent bloque la réussite.
+- daemon, doctor et qualification partagent les mêmes refus d'admissibilité; dirty/non-Git source peut être préparée dans une copie propre séparée; la source originale reste intacte.
+- scanner de projet signale les erreurs de lecture et les JSON invalides, détecte les outils navigateur déclarés, mesure les cgroups imbriqués et refuse une capacité worker si la limite mémoire est trop basse.
+- profils BrowserOS et `NEON_BROWSEROS_MCP_URL` désignent le même endpoint local; un job ne peut lire que le tab-id qu'il a créé et dont l'URL active reste sur l'origine de charte. Le test doit aussi documenter que les requêtes secondaires initiées par la page ne sont pas filtrées par Neon.
+- les archives de commandes, événements, jobs persistants et qualifications respectent leurs limites de conservation; le pré-vol vérifie le volume du framework.
+- les erreurs transitoires reprennent avec backoff; une intervention nécessaire est visible dans l'état et empêche le redémarrage systemd au code 78.
 - les arguments effectifs des sessions autonomes désactivent la recherche Web hébergée pour l'orchestrateur, les workers et le testeur; les MCP/applications non autorisés restent désactivés.
 
 Cette liste décrit les contrôles attendus, pas un résultat d'exécution. Consigner séparément les commandes et sorties réellement obtenues pour chaque campagne de validation.

@@ -15,17 +15,17 @@ const schema = {
   properties: { role: { type: 'string', enum: ['orchestrator', 'worker', 'tester'] }, ready: { type: 'boolean' } },
 };
 
-async function runRole({ binary, home, role, cwd, prompt, schemaPath, outputPath, frameworkRoot, cacheDir, browserOrigin = null, containerBackend = null, enableBrowserOS = false, timeoutSec = 180 }) {
+async function runRole({ binary, home, role, cwd, prompt, schemaPath, outputPath, frameworkRoot, cacheDir, browserOrigin = null, browserMcpEndpoint = null, containerBackend = null, containerBackendBin = null, enableBrowserOS = false, timeoutSec = 180 }) {
   const args = [
     'exec', ...buildCodexSessionArgs({ autonomousSession: true, leanMode: true, bypassHookTrust: enableBrowserOS }),
     '-C', cwd, '--skip-git-repo-check', '--json', '--output-schema', schemaPath, '-o', outputPath, '-',
   ];
   const env = {
-    ...workerEnvironment({ cacheDir, codexHome: home, browserOrigin, containerBackend }),
+    ...workerEnvironment({ cacheDir, codexHome: home, browserOrigin, browserMcpEndpoint, containerBackend, containerBackendBin }),
     PORTABLE_ROOT: frameworkRoot,
     PORTABLE_CODEX_HOME: PORTABLE_PATHS.portableCodexHome || process.env.PORTABLE_CODEX_HOME || '',
     CODEX_HOME: home,
-    NEON_BROWSEROS_MCP_URL: process.env.NEON_BROWSEROS_MCP_URL || '',
+    ...(browserMcpEndpoint ? { NEON_BROWSEROS_MCP_URL: browserMcpEndpoint } : {}),
   };
   try { fs.rmSync(outputPath, { force: true }); } catch {}
   const result = await new Promise((resolve, reject) => {
@@ -60,7 +60,7 @@ export async function runStartupSmoke(projectDir, frameworkRoot = PORTABLE_PATHS
   const project = fs.realpathSync(projectDir);
   const root = fs.realpathSync(frameworkRoot);
   const preflight = runFrameworkPreflight(project, root);
-  const browser = await ensureBrowserOS({ required: preflight.browser.required, configured: preflight.browser.configured, projectDir: project });
+  const browser = await ensureBrowserOS({ required: preflight.browser.required, configured: preflight.browser.configured, configuredEndpoint: preflight.browser.endpoint, projectDir: project });
   const binary = process.env.CODEX_BIN || PORTABLE_PATHS.portableCodexBin || path.join(root, 'runtime', 'node_modules', '.bin', 'codex');
   if (!fs.existsSync(binary)) throw new Error('Startup smoke cannot find the Codex CLI binary.');
 
@@ -97,6 +97,7 @@ export async function runStartupSmoke(projectDir, frameworkRoot = PORTABLE_PATHS
       binary, home: workerHome, role: 'worker', cwd: scratch, schemaPath, outputPath, frameworkRoot: root,
       cacheDir: roleCache('worker'),
       containerBackend: preflight.project_profile.container_backend,
+      containerBackendBin: preflight.project_profile.container_backend_bin,
       prompt: 'Create a regular file named neon-smoke-proof.txt in this temporary workspace with exactly the text NEON_SMOKE_OK and a trailing newline. Do not modify any other file. Return JSON with role="worker" and ready=true only after the file exists.' + containerProbe,
     });
     if (fs.readFileSync(proofPath, 'utf8') !== 'NEON_SMOKE_OK\n') throw new Error('Worker smoke did not create the expected file within its isolated workspace.');
@@ -116,17 +117,19 @@ export async function runStartupSmoke(projectDir, frameworkRoot = PORTABLE_PATHS
       browserSmokeUrl = `http://127.0.0.1:${address.port}${smokePath}`;
     }
     const smokeOrigin = browserSmokeUrl ? new URL(browserSmokeUrl).origin : null;
-    const testerHome = resolveCodexHomeForProfile('neon-worker', scratch, {
+  const testerHome = resolveCodexHomeForProfile('neon-worker', scratch, {
       allowedMcpServers: preflight.browser.required ? ['browseros-neo'] : [],
       browserOrigin: smokeOrigin,
+      browserEndpoint: preflight.browser.endpoint,
     });
     homes.push(testerHome);
     const tester = await runRole({
       binary, home: testerHome, role: 'tester', cwd: scratch, schemaPath, outputPath, frameworkRoot: root,
       cacheDir: roleCache('tester'),
       browserOrigin: smokeOrigin,
+      browserMcpEndpoint: preflight.browser.endpoint,
       enableBrowserOS: preflight.browser.required,
-      prompt: `Read neon-smoke-proof.txt and verify its complete contents equal NEON_SMOKE_OK followed by one newline.${preflight.browser.required ? ` Use BrowserOS Neo MCP only for the local smoke page: call tabs with action="new" and url="${browserSmokeUrl}", then use snapshot or read to verify its title is "Neon startup smoke" and its body contains "NEON_BROWSEROS_OK". Do not inspect or control any other tab.` : ''} Return JSON with role="tester" and ready=true only if every required check passes. Do not modify files or access signed-in accounts.`,
+      prompt: `Read neon-smoke-proof.txt and verify its complete contents equal NEON_SMOKE_OK followed by one newline.${preflight.browser.required ? ` Use BrowserOS Neo MCP only for the local smoke page: call tabs with action="new" and url="${browserSmokeUrl}"; take the returned tab_id and pass it to snapshot or read to verify its current URL, title "Neon startup smoke" and body "NEON_BROWSEROS_OK". Do not inspect or control any other tab.` : ''} Return JSON with role="tester" and ready=true only if every required check passes. Do not modify files or access signed-in accounts.`,
     });
     if (preflight.browser.required && browserRequests < 1) throw new Error('Tester smoke did not reach the local page through BrowserOS Neo.');
     return {

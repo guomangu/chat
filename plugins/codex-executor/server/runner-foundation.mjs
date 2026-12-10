@@ -30,7 +30,7 @@ export class RunnerFoundation {
     const stateRoot = this.dataDir === PORTABLE_PATHS.portableDataDir && PORTABLE_PATHS.portableRoot
       ? path.join(PORTABLE_PATHS.portableRoot, '.neon')
       : path.join(this.dataDir, '.neon');
-    this.stateStore = new StateStore(stateRoot);
+    this.stateStore = new StateStore(stateRoot, { maxJobs: RUNTIME_CONFIG.NEON_STATE_MAX_JOBS, maxEventBytes: RUNTIME_CONFIG.NEON_EVENT_LOG_MAX_BYTES });
     this.jobsDir = path.join(this.dataDir, 'jobs');
     this.lanesFile = path.join(this.dataDir, 'lanes.json');
     fs.mkdirSync(this.jobsDir, { recursive: true, mode: 0o700 });
