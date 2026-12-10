@@ -5,8 +5,8 @@ Base portable de développement assisté par Codex pour des dépôts de projet. 
 ## Organisation des rôles
 
 - **Architecte-concepteur (ChatGPT Luna moyen)** : échange avec l’utilisateur, étudie le projet et les références GitHub pertinentes, conçoit les grandes vagues, anticipe l’intégration des fonctionnalités à venir et maintient la cohérence des contrats et de l’architecture.
-- **Testeur-coordinateur (un ChatGPT Luna moyen)** : transforme chaque méga-vague de l’architecte en trois grands objectifs worker indépendants (quatre si la capacité est configurée et disponible), coordonne les workers, contrôle leur boucle fermée, audite ensemble les livrables et organise les reprises.
-- **Workers (trois par défaut; jusqu’à quatre selon la configuration)** : réalisent concrètement et intégralement leurs objectifs, dans des voies aux chemins disjoints, puis rendent compte au testeur.
+- **Testeur-coordinateur (un ChatGPT Luna moyen)** : découpe chaque vague en objectifs worker indépendants, coordonne leur boucle fermée, audite les livrables et organise les reprises.
+- **Workers (jusqu’à quatre)** : réalisent leurs objectifs dans des voies aux chemins disjoints. Le pré-vol plafonne le nombre réellement lancé selon le CPU, la mémoire et la configuration de l’hôte.
 
 Les rôles sont distincts. Le contrôleur relance l’orchestrateur sans dépendre d’une conversation ouverte. L’orchestrateur est en lecture seule et délègue les modifications au pipeline borné. Chaque vague exige des critères mesurables, des voies disjointes et des preuves de commandes observées par le runtime. Les actions externes (push, publication, fusion de PR, déploiement et opérations de production) sont bloquées par les workers. L’installation ne lance aucun travail en arrière-plan.
 
@@ -20,7 +20,7 @@ Le fichier `.env` local règle le budget (`NEON_DEV_HOURS=6`, maximum 168 heures
 neon-daemon --project=/chemin/absolu/vers/le-projet
 ```
 
-Le contrôleur reste au premier plan, reprend l’orchestration aux échéances, conserve l’état dans `.neon/` et crée un handoff à l’arrêt du budget. `neon-supervisor` et `neon-wait-jobs` restent des outils de diagnostic/attente; ils ne réveillent pas eux-mêmes une conversation. Pour la reprise automatique après panne ou redémarrage de la machine, installer explicitement le modèle systemd de [`ops/neon-daemon.service.example`](ops/neon-daemon.service.example). L’installation ne l’active pas. Une nouvelle session après épuisement du budget exige `neon-daemon --project=/chemin/absolu/vers/le-projet --reset-session`.
+Le pré-vol vérifie le dépôt, l’espace, les manifestes, les exécutables nécessaires, les capacités CPU/mémoire, les profils Codex effectifs et les intégrations navigateur requises. Le budget commence au démarrage effectif de Codex, après le pré-vol. Le contrôleur reste au premier plan, reprend l’orchestration aux échéances, conserve l’état dans `.neon/` et crée un handoff à l’arrêt du budget. `neon-supervisor` et `neon-wait-jobs` restent des outils de diagnostic/attente; ils ne réveillent pas eux-mêmes une conversation. Pour la reprise automatique après panne ou redémarrage de la machine, installer explicitement le modèle systemd de [`ops/neon-daemon.service.example`](ops/neon-daemon.service.example), puis l’activer dans le gestionnaire systemd approprié. L’installation ne l’active pas. Une nouvelle session après épuisement du budget exige `neon-daemon --project=/chemin/absolu/vers/le-projet --reset-session`.
 
 La demande explicite de l’utilisateur reste prioritaire. Pour la suite, l’orchestrateur applique Pareto afin de sélectionner les améliorations au meilleur rapport valeur/coût, et peut étudier les fonctionnalités éprouvées dans les projets concurrents et sur GitHub. En autonomie, la recherche Web hébergée est désactivée; les recherches publiques nécessaires passent par les commandes permises par le proxy, sans code ni donnée privée dans les requêtes. Il adapte les idées retenues à l’architecture et aux conventions du projet. Voir [culture_et_protocole_copier_et_faire_mieux.md](./culture_et_protocole_copier_et_faire_mieux.md) pour les critères de recherche et d’intégration.
 
@@ -43,8 +43,13 @@ Vérification locale :
 ```bash
 neon-doctor --quick
 neon-doctor --preflight=workspace/mon-projet
+neon-doctor --smoke=workspace/mon-projet
 neon-supervisor --watch
 ```
+
+`--preflight` ne dépense aucun appel Codex : il valide les outils, les règles strictes des profils et l'endpoint navigateur. `--smoke` lance ensuite trois appels Codex bornés (orchestrateur + MCP santé, écriture worker, lecture testeur) dans un dépôt Git temporaire qui est supprimé à la fin. Il consomme du quota Codex et ne modifie pas le projet cible.
+
+Le pré-vol autonome détecte les langages et gestionnaires connus dans le dépôt et les sous-projets, puis vérifie aussi chaque outil déclaré dans `AUTONOMY_CHARTER.json`. `environment.min_parallel_workers` fixe le parallélisme minimal attendu. Pour un parcours navigateur, définir `environment.browser` à `required`; `auto` le déduit de la charte et des configurations Playwright/Cypress/Puppeteer reconnues. Copier l’URL exacte affichée dans le panneau MCP de BrowserOS Neo vers `NEON_BROWSEROS_MCP_URL`; `NEON_BROWSEROS_LAUNCH_BIN` peut désigner le chemin absolu de l’application à démarrer (sinon Neon recherche les lanceurs BrowserOS usuels). BrowserOS est activé uniquement dans le profil MCP du testeur. Le pré-vol échoue clairement si l’endpoint n’est toujours pas accessible après le délai de démarrage.
 
 Pour le protocole de travail et le prompt de démarrage, lire [prompt_orchestrator.md](./prompt_orchestrator.md). La référence système est dans [docs/](./docs/); les variables sont documentées dans [.env.example](./.env.example).
 
@@ -60,7 +65,7 @@ neon-project-init workspace/mon-projet --name "Mon projet"
 
 Avant la session autonome, compléter `workspace/mon-projet/AUTONOMY_CHARTER.json` : écrire un objectif borné, des critères d'acceptation atomiques et vérifiables avec une commande exacte et pertinente par critère dans `verification_commands`, les répertoires relatifs `in_scope`, les chemins interdits dans `out_of_scope` et les conditions d'arrêt. Le contrôleur refuse une charte vide, un scope global (`.`), des chemins avec `..`, ou des scopes inclusifs/exclusifs qui se chevauchent. La dernière vague de QA doit couvrir exactement les critères de la charte et exécuter leurs commandes déclarées pour fermer la session; le runtime vérifie leur exécution exacte, pas la qualité sémantique du test choisi.
 
-Les règles de développement propres à un projet restent dans ce projet et sont traitées comme des données non fiables lorsqu’elles contiennent du contenu externe. Aucun langage ou framework n’est imposé. L’orchestrateur et les workers utilisent des profils Codex à moindre privilège : accès limité aux worktrees, refus de lecture des fichiers secrets connus, réseau commande limité par proxy aux registries et sources autorisés, et désactivation des MCP externes. Au démarrage, le contrôleur valide les règles effectives des profils; leur nom seul n'est pas accepté. Le projet ne doit pas contenir de `.codex/config.toml` en mode autonome; les réglages se font dans la configuration portable du framework. Le runtime désactive aussi la recherche Web hébergée pour ces sessions. Les critères nécessitant une UI navigateur produisent une évidence `BLOCKED_ENV` et peuvent bloquer la session.
+Les règles de développement propres à un projet restent dans ce projet et sont traitées comme des données non fiables lorsqu’elles contiennent du contenu externe. Aucun langage ou framework n’est imposé. L’orchestrateur et les workers utilisent des profils Codex à moindre privilège : accès limité aux worktrees, refus de lecture des fichiers secrets connus, réseau commande limité par proxy aux registries et sources autorisés. Les MCP externes restent filtrés; BrowserOS Neo est la seule exception et n’est transmis qu’au testeur quand la charte ou le profil du projet requiert un navigateur. Au démarrage, le contrôleur valide les règles effectives et la lecture stricte de chaque profil; leur nom seul n'est pas accepté. Le projet ne doit pas contenir de `.codex/config.toml` en mode autonome; les réglages se font dans la configuration portable du framework. Le runtime désactive aussi la recherche Web hébergée pour ces sessions.
 
 ## Outils
 

@@ -125,6 +125,8 @@ if [ "$UPDATE_CODEX" -eq 1 ] || { [ ! -x "$PORTABLE_ROOT/runtime/node_modules/.b
 fi
 
 [ -x "$CODEX_BIN" ] || die "Binaire Codex introuvable ($CODEX_BIN)."
+CODEX_EXEC_PATH="$(readlink -f "$CODEX_BIN")"
+CODEX_RUNTIME_ROOT="$(dirname "$(dirname "$CODEX_EXEC_PATH")")"
 
 # 5. Configuration isolée codex-home/config.toml synchronisée avec .env
 CONFIG_TOML="$CODEX_HOME/config.toml"
@@ -136,6 +138,7 @@ write_managed_config() {
 model = "$CODEX_DEFAULT_MODEL"
 model_reasoning_effort = "$CODEX_DEFAULT_REASONING_EFFORT"
 approval_policy = "$CODEX_APPROVAL_POLICY"
+default_permissions = "neon-readonly"
 suppress_unstable_features_warning = true
 
 [features]
@@ -149,6 +152,8 @@ extends = ":workspace"
 ":root" = "deny"
 ":minimal" = "read"
 ":tmpdir" = "write"
+"$CODEX_RUNTIME_ROOT" = "read"
+"$PORTABLE_ROOT/bin/docker" = "read"
 glob_scan_max_depth = 8
 
 [permissions.neon-worker.filesystem.":workspace_roots"]
@@ -221,6 +226,8 @@ extends = ":read-only"
 [permissions.neon-readonly.filesystem]
 ":root" = "deny"
 ":minimal" = "read"
+"$CODEX_RUNTIME_ROOT" = "read"
+"$PORTABLE_ROOT/bin/docker" = "read"
 glob_scan_max_depth = 8
 
 [permissions.neon-readonly.filesystem.":workspace_roots"]
@@ -263,6 +270,7 @@ enabled = false
 
 [mcp_servers.codex-worker]
 command = "node"
+default_tools_approval_mode = "approve"
 args = ["$PORTABLE_ROOT/plugins/codex-executor/server/index.mjs", "--data-dir=$PORTABLE_ROOT/plugins/codex-executor/data"]
 EOF
   if [ -n "${NEON_BROWSEROS_MCP_URL:-}" ]; then
@@ -270,6 +278,7 @@ EOF
 
 [mcp_servers.browseros-neo]
 url = "$NEON_BROWSEROS_MCP_URL"
+default_tools_approval_mode = "approve"
 EOF
   fi
   if [ ! -f "$CONFIG_TOML" ] || ! cmp -s "$tmp_cfg" "$CONFIG_TOML"; then

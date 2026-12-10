@@ -12,9 +12,9 @@ import { runWavePipelineImpl } from './wave-pipeline.mjs';
 import { LoopGuard, ZeroProgressWatchdog } from './loop-guard.mjs';
 import { archiveAndSummarize, terminateProcessGroup, redactSecrets } from './process-exec.mjs';
 import { StateStore } from './state-store.mjs';
-import { mcpEnabledOverride, validateCodexPermissionProfiles } from './codex-profile-guard.mjs';
+import { validateCodexPermissionProfiles } from './codex-profile-guard.mjs';
 
-const { DANGEROUS_COMMAND_RULES, checkDangerousCommand, DEFAULT_APPROVAL_POLICY, DEFAULT_AUTO_ROTATE_TOKENS, DEFAULT_CHECK_INTERVAL_MINUTES, DEFAULT_CHECK_INTERVAL_SEC, DEFAULT_CONFIG, DEFAULT_CONTEXT_WINDOW, DEFAULT_DEV_HOURS, DEFAULT_DEV_MINUTES, DEFAULT_LANE_IDLE_MINUTES, DEFAULT_MAX_COMMANDS, DEFAULT_MAX_CONCURRENCY, DEFAULT_MAX_CONTROL_CYCLES, DEFAULT_MAX_PERSISTED_JOBS, DEFAULT_MODEL, DEFAULT_PROFILE, DEFAULT_REASONING_EFFORT, DEFAULT_SANDBOX, DEFAULT_WORKER_TIMEOUT_SEC, DISABLED_BLOAT_FEATURES, EFFORT_TO_PROFILE, ENABLED_LEAN_FEATURES, IGNORED_FS_DIRS, KNOWN_MODEL_SPECS, MAX_NO_PROGRESS_MS, PORTABLE_PATHS, PROFILE_TO_EFFORT, RUNTIME_CONFIG, VALID_APPROVAL_POLICIES, VALID_EFFORTS, VALID_SANDBOXES, loadPortableDotEnv, resolvePortablePaths } = C;
+const { DANGEROUS_COMMAND_RULES, buildCodexSessionArgs, checkDangerousCommand, DEFAULT_APPROVAL_POLICY, DEFAULT_AUTO_ROTATE_TOKENS, DEFAULT_CHECK_INTERVAL_MINUTES, DEFAULT_CHECK_INTERVAL_SEC, DEFAULT_CONFIG, DEFAULT_CONTEXT_WINDOW, DEFAULT_DEV_HOURS, DEFAULT_DEV_MINUTES, DEFAULT_LANE_IDLE_MINUTES, DEFAULT_MAX_COMMANDS, DEFAULT_MAX_CONCURRENCY, DEFAULT_MAX_CONTROL_CYCLES, DEFAULT_MAX_PERSISTED_JOBS, DEFAULT_MODEL, DEFAULT_PROFILE, DEFAULT_REASONING_EFFORT, DEFAULT_SANDBOX, DEFAULT_WORKER_TIMEOUT_SEC, DISABLED_BLOAT_FEATURES, EFFORT_TO_PROFILE, ENABLED_LEAN_FEATURES, IGNORED_FS_DIRS, KNOWN_MODEL_SPECS, MAX_NO_PROGRESS_MS, PORTABLE_PATHS, PROFILE_TO_EFFORT, RUNTIME_CONFIG, VALID_APPROVAL_POLICIES, VALID_EFFORTS, VALID_SANDBOXES, loadPortableDotEnv, resolvePortablePaths } = C;
 const { captureFsSnapshot, captureGitState, comparePathStr, diffFsSnapshots, diffGitStates, execQuick, fileHashShort, globToRegex, isGitRepo, isTransientTempPath, killProcessTree, normalizeCwdKey, normalizeRelPath, pathMatchesAny, pathMatchesPattern, patternsOverlap, redactObject, round1, safeReadJson, sha256Short, toTomlPath, truncateText, workerEnvironment, worktreeFingerprint, writeJsonAtomic } = U;
 const { findRolloutFile, readRolloutCacheStats } = L;
 
@@ -41,13 +41,7 @@ export class RunnerTools extends RunnerRuntime {
     const args = invokeMode === 'resume' ? ['exec', 'resume'] : ['exec'];
 
     // Keep ALL model/sandbox/feature/instruction flags 100% IDENTICAL between exec & exec resume
-    args.push('-m', model);
-    args.push('-c', `model_reasoning_effort="${reasoningEffort}"`);
-    args.push('-c', 'model_reasoning_summary="none"');
-    args.push('-c', 'hide_agent_reasoning=true');
-    args.push('-c', 'suppress_unstable_features_warning=true');
-    args.push('-c', 'notify=[]');
-    args.push('-c', `approval_policy="${DEFAULT_APPROVAL_POLICY}"`);
+    args.push(...buildCodexSessionArgs({ model, reasoningEffort, approvalPolicy: DEFAULT_APPROVAL_POLICY, autonomousSession, leanMode }));
     const permissionProfile = sandbox === 'read-only'
       ? 'neon-readonly'
       : sandbox === 'danger-full-access' ? ':danger-full-access' : 'neon-worker';
@@ -59,21 +53,12 @@ export class RunnerTools extends RunnerRuntime {
       try { validateCodexPermissionProfiles(configText); }
       catch (error) { throw new Error(`Codex permission profile configuration is invalid: ${error.message} Run ./install.sh --sync-config.`); }
     }
-    args.push('-c', `default_permissions="${permissionProfile}"`);
-    if (autonomousSession) args.push('-c', 'web_search="disabled"');
 
     if (serviceTier) {
       args.push('-c', `service_tier="${serviceTier}"`);
     }
 
     if (leanMode) {
-      for (const srv of this._getConfiguredMcpServers()) {
-        if (srv === 'browseros-neo' && sandbox === 'danger-full-access') continue;
-        args.push('-c', mcpEnabledOverride(srv));
-      }
-      for (const feat of DISABLED_BLOAT_FEATURES) {
-        args.push('--disable', feat);
-      }
       for (const feat of ENABLED_LEAN_FEATURES) {
         args.push('--enable', feat);
       }

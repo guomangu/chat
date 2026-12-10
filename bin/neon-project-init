@@ -40,6 +40,11 @@ if [ ! -f "$TARGET_DIR/AUTONOMY_CHARTER.json" ]; then
   "verification_commands": {},
   "in_scope": [],
   "out_of_scope": [],
+  "environment": {
+    "required_tools": [],
+    "min_parallel_workers": 1,
+    "browser": "auto"
+  },
   "stopping_conditions": [
     "Stop when all acceptance criteria are verified.",
     "Stop and report a blocker when a required permission or environment is unavailable."

@@ -25,12 +25,29 @@ export function readAutonomyCharter(projectDir) {
   const inScope = normalizeScope(parsed.in_scope);
   const outOfScope = normalizeScope(parsed.out_of_scope || []);
   const stopping = [...new Set(parsed.stopping_conditions.map((x) => x.trim()).filter(Boolean))];
+  const rawEnvironment = parsed.environment === undefined ? {} : parsed.environment;
+  if (!rawEnvironment || typeof rawEnvironment !== 'object' || Array.isArray(rawEnvironment)) throw new Error('Charter environment must be an object.');
+  const requiredTools = Array.isArray(rawEnvironment.required_tools) ? [...new Set(rawEnvironment.required_tools.map((x) => String(x).trim()))] : [];
+  const minParallelWorkers = rawEnvironment.min_parallel_workers === undefined ? 1 : Number(rawEnvironment.min_parallel_workers);
+  const browserMode = rawEnvironment.browser === undefined ? 'auto' : rawEnvironment.browser;
+  if (requiredTools.some((tool) => !/^[A-Za-z0-9._+-]{1,60}$/.test(tool)) || requiredTools.length > 40) throw new Error('environment.required_tools must contain executable names only.');
+  if (!Number.isInteger(minParallelWorkers) || minParallelWorkers < 1 || minParallelWorkers > 4) throw new Error('environment.min_parallel_workers must be an integer from 1 to 4.');
+  if (!['auto', 'required', 'disabled'].includes(browserMode)) throw new Error('environment.browser must be auto, required, or disabled.');
   const protectedPart = (part) => part === '.git' || part === '.neon' || part === '.codex' || part === '.secrets' || part === '.aws' || part === '.ssh' || part === '.netrc' || part === '.git-credentials' || part === '.npmrc' || part === '.pypirc' || part === '.env' || part.startsWith('.env.') || /^(?:(?:credentials?|secrets?|token)(?:[-_.].*)?|service[-_]?account(?:[-_.].*)?|id_(?:rsa|ed25519)|.*\.(?:pem|p12|pfx|key))$/i.test(part);
   const unsafeScope = [...inScope, ...outOfScope].some((item) => !item || item === '.' || item.startsWith('/') || /^[a-z]:/i.test(item) || item.split('/').some((part) => part === '.' || part === '..' || protectedPart(part)) || /[*?]/.test(item) || item.length > 300);
   const overlaps = inScope.some((inside) => outOfScope.some((outside) => inside === outside || inside.startsWith(`${outside}/`) || outside.startsWith(`${inside}/`)));
   if (parsed.version !== 1 || objective.length < 12 || objective.length > 4000 || !acceptance.length || acceptance.length > 40 || acceptance.some((x) => x.length < 8 || x.length > 500) || !inScope.length || inScope.length > 100 || outOfScope.length > 100 || unsafeScope || overlaps || !stopping.length || stopping.length > 20 || stopping.some((x) => x.length < 8 || x.length > 500)) {
     throw new Error('Complete AUTONOMY_CHARTER.json with version=1, a bounded objective, measurable acceptance criteria, at least one literal in_scope path, and stopping_conditions before starting the daemon.');
   }
-  const normalized = { version: 1, objective, acceptance_criteria: acceptance, verification_commands: commands, in_scope: inScope, out_of_scope: outOfScope, stopping_conditions: stopping };
+  const normalized = {
+    version: 1,
+    objective,
+    acceptance_criteria: acceptance,
+    verification_commands: commands,
+    in_scope: inScope,
+    out_of_scope: outOfScope,
+    stopping_conditions: stopping,
+    environment: { required_tools: requiredTools, min_parallel_workers: minParallelWorkers, browser: browserMode },
+  };
   return { normalized, digest: crypto.createHash('sha256').update(JSON.stringify(normalized)).digest('hex') };
 }

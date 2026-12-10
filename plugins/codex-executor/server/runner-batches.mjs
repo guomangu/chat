@@ -316,6 +316,7 @@ export class RunnerBatches extends RunnerTools {
       serviceTier,
       autonomousSession,
       secretProfile: params.secret_profile || null,
+      enableBrowserOS: params.enableBrowserOS === true,
       guardConfig: {
         strictGuard,
         allowDestructive,

@@ -8,6 +8,7 @@ Valeurs par défaut du profil Luna medium; bornes appliquées par `config-runtim
 | `NEON_ORCHESTRATOR_INTERVAL_MIN` | 20 | 0.1–30 | Public; tick demandé |
 | `NEON_ORCHESTRATOR_MAX_INTERVAL_MIN` | 30 | 1–60 | Public; plafond absolu |
 | `NEON_ORCHESTRATOR_RUN_TIMEOUT_SEC` | 3600 | 60–7200 | Public; durée murale max d'un tour Codex orchestrateur |
+| `NEON_ORCHESTRATOR_RETRY_BASE_SEC` / `NEON_ORCHESTRATOR_RETRY_MAX_SEC` | 30/300 | 5–3600 / 5–7200 | Public; reprise bornée avec backoff après une erreur transitoire |
 | `NEON_SESSION_FINALIZE_RESERVE_SEC` | 300 | 60–3600 | Public; réserve finale, aucun nouveau wave-start après sa fenêtre sûre |
 | `NEON_SESSION_LOG_MAX_BYTES` | 500000000 | 10 MB–10 GB | Public; plafond cumulatif conservé des sorties JSONL du daemon par projet, tous les runs/sessions confondus |
 | `NEON_HEARTBEAT_SEC` | 60 | 5–600 | Public; lease job |
@@ -20,7 +21,10 @@ Valeurs par défaut du profil Luna medium; bornes appliquées par `config-runtim
 | `CODEX_AUTO_ROTATE_TOKENS` | 70000 | 32000–185000 | Public; contexte |
 | `CODEX_LANE_IDLE_MINUTES` | 45 | 5–240 | Public; cache |
 | `CODEX_MAX_OUTPUT_CHARS` | 4000 | 500–20000 | Public; sortie LLM |
-| `CODEX_MAX_CONCURRENCY` | 3 | 1–4 | Public; workers |
+| `CODEX_MAX_CONCURRENCY` | 4 | 1–4 | Public; plafond workers avant réduction selon l'hôte |
+| `NEON_MIN_WORKERS_PER_WAVE` | 1 | 1–4 | Public; minimum compatible avec la capacité réelle de l'hôte |
+| `NEON_BROWSEROS_START_TIMEOUT_SEC` | 45 | 5–180 | Public; attente de l'endpoint MCP après lancement demandé |
+| `NEON_BROWSEROS_MCP_URL` / `NEON_BROWSEROS_LAUNCH_BIN` | vide / vide | endpoint loopback / chemin absolu | Copier l'URL affichée dans BrowserOS; lancement facultatif de l'application si la charte le requiert |
 | `NEON_WORKER_ENV_ALLOWLIST` | vide | noms de variables exacts | Public; variables non sensibles à transmettre explicitement; les motifs de secrets restent interdits |
 | `NEON_MAX_FIX_ROUNDS_PER_WAVE` | 2 | 0–5 | Public; boucle QA |
 | `NEON_TARGET_WAVE_SIZE_MIN/MAX` | 20/30 | 1–120 | Public; dimensionnement indicatif |
@@ -40,4 +44,4 @@ Le `.env` local peut remplacer les valeurs par défaut; les bornes restent impos
 
 En session autonome, le daemon et les jobs ajoutent l'override Codex `web_search="disabled"`. La recherche Web hébergée est ainsi désactivée; l'accès réseau en ligne de commande reste borné par le proxy et ses hôtes autorisés.
 
-Le proxy des commandes worker n'autorise que des registries/sources configurés (npm, PyPI, crates.io, Go, Maven/Gradle, NuGet, RubyGems, GitHub source et localhost QA). Un projet avec un registry privé doit ajouter explicitement son domaine aux `[permissions.neon-worker.network.domains]` du `CODEX_HOME` isolé, sans désactiver le proxy. Les MCP externes, Apps et surfaces navigateur ne sont pas contrôlés par ce proxy et restent désactivés dans la session autonome. Les permission profiles sont une fonctionnalité Codex en évolution; après une mise à jour CLI, revoir le profil effectif et ses règles avant d'exploiter l'autonomie.
+Le proxy des commandes worker n'autorise que des registries/sources configurés (npm, PyPI, crates.io, Go, Maven/Gradle, NuGet, RubyGems, GitHub source et localhost QA). Un projet avec un registry privé doit ajouter explicitement son domaine aux `[permissions.neon-worker.network.domains]` du `CODEX_HOME` isolé, sans désactiver le proxy. Le pré-vol inspecte les manifestes et commandes de vérification, vérifie les outils sur le `PATH` hérité ou dans le projet, puis réduit la concurrence selon les CPU et la mémoire disponibles. Un manifeste Compose demande aussi un contrôle du moteur et de ses permissions; les caches et données XDG des workers sont privés par vague. BrowserOS Neo est filtré vers le rôle testeur seulement lorsque son usage est requis et que son endpoint MCP a répondu à l'initialisation. Les Apps et autres MCP restent désactivés dans les profils autonomes. Les permission profiles sont une fonctionnalité Codex en évolution; après une mise à jour CLI, revoir le profil effectif et ses règles avant d'exploiter l'autonomie.

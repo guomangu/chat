@@ -1,0 +1,30 @@
+#!/bin/sh
+set -e
+
+self="$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")"
+old_ifs=$IFS
+IFS=:
+for directory in $PATH; do
+  [ -n "$directory" ] || continue
+  candidate="$directory/docker"
+  [ -x "$candidate" ] || continue
+  resolved="$(readlink -f "$candidate" 2>/dev/null || printf '%s' "$candidate")"
+  [ "$resolved" = "$self" ] && continue
+  if [ "$1" = "compose" ] && ! "$candidate" compose version >/dev/null 2>&1; then
+    continue
+  fi
+  IFS=$old_ifs
+  exec "$candidate" "$@"
+done
+IFS=$old_ifs
+
+if command -v podman >/dev/null 2>&1; then
+  if [ "$1" = "compose" ] && ! podman compose version >/dev/null 2>&1; then
+    echo "Podman is installed but its Compose provider is unavailable." >&2
+    exit 127
+  fi
+  exec podman "$@"
+fi
+
+echo "No Docker or Podman CLI is available on this host." >&2
+exit 127

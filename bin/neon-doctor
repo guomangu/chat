@@ -11,18 +11,43 @@ QUICK=0
 LIVE=0
 PREFLIGHT=0
 PREFLIGHT_DIR="$PWD"
+SMOKE=0
+SMOKE_DIR="$PWD"
 for arg in "$@"; do
   case "$arg" in
     --quick) QUICK=1 ;;
     --live) LIVE=1 ;;
     --preflight) PREFLIGHT=1 ;;
     --preflight=*) PREFLIGHT=1; PREFLIGHT_DIR="${arg#--preflight=}" ;;
+    --smoke) SMOKE=1 ;;
+    --smoke=*) SMOKE=1; SMOKE_DIR="${arg#--smoke=}" ;;
     -h|--help)
-      echo "Usage: neon-doctor [--quick] [--live] [--preflight[=PROJECT_DIR]]"
+      echo "Usage: neon-doctor [--quick] [--live] [--preflight[=PROJECT_DIR] | --smoke[=PROJECT_DIR]]"
       exit 0
       ;;
   esac
 done
+
+if [ "$SMOKE" -eq 1 ]; then
+  node --input-type=module - "$SMOKE_DIR" "$PORTABLE_ROOT" <<'NODE'
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+const [projectDir, frameworkRoot] = process.argv.slice(2);
+try {
+  const { runStartupSmoke } = await import(pathToFileURL(path.join(frameworkRoot, 'plugins/codex-executor/server/startup-smoke.mjs')).href);
+  const result = await runStartupSmoke(projectDir, frameworkRoot);
+  console.log('[OK] Live startup smoke completed.');
+  console.log('[HOST] ' + result.preflight.host.cpu_count + ' CPU · ' + Math.floor(result.preflight.host.memory_limit_bytes / 1024 ** 3) + ' GiB · concurrency ' + result.preflight.host.effective_max_concurrency);
+  console.log('[ROLES] ' + result.roles.join(' → '));
+  console.log('[MCP] ' + result.mcp + (result.browser.required ? ' · BrowserOS ' + result.browser.status : ' · BrowserOS not required'));
+  console.log('[SCRATCH] ' + result.scratch_project);
+} catch (error) {
+  console.error('[FAIL] ' + error.message);
+  process.exitCode = 1;
+}
+NODE
+  exit $?
+fi
 
 PASS=0
 WARN=0
@@ -39,9 +64,18 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 const [projectDir, frameworkRoot] = process.argv.slice(2);
 try {
-  const { runFrameworkPreflight } = await import(pathToFileURL(path.join(frameworkRoot, 'plugins/codex-executor/server/preflight.mjs')).href);
+  const { runFrameworkPreflight, probeBrowserOS } = await import(pathToFileURL(path.join(frameworkRoot, 'plugins/codex-executor/server/preflight.mjs')).href);
   const result = runFrameworkPreflight(projectDir, frameworkRoot);
-  console.log(`[OK] Preflight passed; free disk ${Math.floor(result.free_bytes / 1024 ** 3)} GiB; ports checked: ${result.port_checks.map(x => x.port).join(', ')}`);
+  console.log('[OK] Preflight passed; free disk ' + Math.floor(result.free_bytes / 1024 ** 3) + ' GiB; ports checked: ' + result.port_checks.map(x => x.port).join(', '));
+  console.log('[HOST] ' + result.project_profile.host.cpu_count + ' CPU · ' + Math.floor(result.project_profile.host.memory_limit_bytes / 1024 ** 3) + ' GiB memory · concurrency ' + result.project_profile.host.effective_max_concurrency + '/' + result.project_profile.host.configured_max_concurrency);
+  console.log('[PROJECT] Detected: ' + (result.project_profile.project.manifests.join(', ') || 'no recognized manifest'));
+  console.log('[TOOLS] ' + (result.project_profile.tools.map(x => x.name + '=' + (x.available ? 'ready' : 'missing')).join(', ') || 'no extra toolchain requirements'));
+  if (result.project_profile.container_backend) console.log('[CONTAINER] ' + result.project_profile.container_backend);
+  console.log('[CODEX] ' + result.codex.profiles_checked.map(x => x.role + ':' + x.profile).join(', ') + ' (' + (result.codex.codex_version || 'version unknown') + ')');
+  if (result.browser.required) {
+    if (await probeBrowserOS()) console.log('[BROWSER] BrowserOS Neo MCP reachable');
+    else throw new Error('BrowserOS Neo is required by the charter but its MCP endpoint is offline.');
+  } else console.log('[BROWSER] Not required for this charter');
   if (result.doc_curation_required) console.log(`[WARN] Documentation curation required: ${JSON.stringify(result.doc_audit.errors)}`);
   process.exitCode = 0;
 } catch (error) {

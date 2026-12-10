@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { IGNORED_FS_DIRS, RUNTIME_CONFIG } from './runner-config.mjs';
+import { IGNORED_FS_DIRS, PORTABLE_PATHS, RUNTIME_CONFIG } from './runner-config.mjs';
 import { redactSecrets } from './process-exec.mjs';
 
 export function isTransientTempPath(relPath) {
@@ -181,7 +181,7 @@ export function execQuick(cmd, args, opts = {}) {
 }
 
 export function workerEnvironment(opts) {
-  const systemKeys = new Set(['PATH','HOME','USER','LOGNAME','SHELL','TMPDIR','TMP','TEMP','LANG','LC_ALL','TERM','SYSTEMROOT','WINDIR','COMSPEC','PATHEXT','CI','NO_COLOR','FORCE_COLOR']);
+  const systemKeys = new Set(['PATH','HOME','USER','LOGNAME','SHELL','TMPDIR','TMP','TEMP','LANG','LC_ALL','TERM','SYSTEMROOT','WINDIR','COMSPEC','PATHEXT','CI','NO_COLOR','FORCE_COLOR','ZDOTDIR','XDG_RUNTIME_DIR']);
   const customKeys = new Set(String(process.env.NEON_WORKER_ENV_ALLOWLIST || '').split(',').map((x) => x.trim()).filter(Boolean));
   const secretName = /(?:PASSWORD|SECRET|PRIVATE|CREDENTIAL|DATABASE_URL|DB_URL|DSN|COOKIE|AUTHORIZATION|AUTH_TOKEN|BEARER|JWT|ACCESS_TOKEN|EMAIL|(?:^|_)KEY$|(?:^|_)TOKEN$|(?:^|_)(?:URL|URI)$)/i;
   const env = {};
@@ -190,8 +190,11 @@ export function workerEnvironment(opts) {
     if (!(systemKeys.has(key) || customKeys.has(key) || ordinaryRuntimeKey) || secretName.test(key)) continue;
     env[key] = value;
   }
+  if (opts.codexHome) env.CODEX_HOME = opts.codexHome;
   if (opts.cacheDir) {
-    env.TMPDIR = path.dirname(opts.cacheDir);
+    env.TMPDIR = path.join(opts.cacheDir, 'tmp');
+    env.TEMP = env.TMPDIR;
+    env.TMP = env.TMPDIR;
     env.npm_config_cache = path.join(opts.cacheDir, 'npm');
     env.NPM_CONFIG_USERCONFIG = process.platform === 'win32' ? 'NUL' : '/dev/null';
     env.YARN_CACHE_FOLDER = path.join(opts.cacheDir, 'yarn');
@@ -202,6 +205,18 @@ export function workerEnvironment(opts) {
     env.GOCACHE = path.join(opts.cacheDir, 'go-build');
     env.GRADLE_USER_HOME = path.join(opts.cacheDir, 'gradle');
     env.COREPACK_HOME = path.join(opts.cacheDir, 'corepack');
+    env.XDG_CONFIG_HOME = path.join(opts.cacheDir, 'xdg-config');
+    env.XDG_DATA_HOME = path.join(opts.cacheDir, 'xdg-data');
+    env.XDG_CACHE_HOME = path.join(opts.cacheDir, 'xdg-cache');
+    for (const dir of [env.TMPDIR, env.XDG_CONFIG_HOME, env.XDG_DATA_HOME, env.XDG_CACHE_HOME]) {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      try { fs.chmodSync(dir, 0o700); } catch {}
+    }
+    env.ZDOTDIR = path.join(opts.cacheDir, 'shell');
+    fs.mkdirSync(env.ZDOTDIR, { recursive: true, mode: 0o700 });
+    const portableBinDir = PORTABLE_PATHS.portableRoot ? path.join(PORTABLE_PATHS.portableRoot, 'bin') : '';
+    const shellQuote = (value) => "'" + String(value).replaceAll("'", "'\\''") + "'";
+    fs.writeFileSync(path.join(env.ZDOTDIR, '.zshenv'), portableBinDir ? `export PATH=${shellQuote(portableBinDir)}:"$PATH"\n` : '', { mode: 0o600 });
     env.MAVEN_OPTS = `${env.MAVEN_OPTS || ''} -Dmaven.repo.local=${path.join(opts.cacheDir, 'maven')}`.trim();
   }
   if (opts.secretProfile === 'tester') {

@@ -1,3 +1,7 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { PORTABLE_PATHS } from './runner-config.mjs';
+
 const SENSITIVE_PATH_RULES = [
   '**/.env', '**/.env.*', '**/*.env', '**/*.env.*', '**/.secrets/**',
   '**/.neon/**', '**/.codex/**', '**/credentials.json', '**/secrets.json',
@@ -108,7 +112,14 @@ export function validateCodexPermissionProfiles(text) {
   requireValue(workerFs, ':root', 'deny', workerFsName);
   requireValue(workerFs, ':minimal', 'read', workerFsName);
   requireValue(workerFs, ':tmpdir', 'write', workerFsName);
-  requireOnlyKeys(workerFs, new Set([':root', ':minimal', ':tmpdir', 'glob_scan_max_depth']), workerFsName);
+  const codexExecPath = (() => { const candidate = PORTABLE_PATHS.portableCodexBin || process.env.CODEX_BIN; try { return candidate ? fs.realpathSync(candidate) : null; } catch { return candidate || null; } })();
+  const codexRuntimeRoot = codexExecPath ? path.resolve(path.dirname(codexExecPath), '..', '..') : null;
+  const allowedRuntimePaths = new Set([
+    ...(codexRuntimeRoot ? [codexRuntimeRoot] : []),
+    ...(PORTABLE_PATHS.portableRoot ? [path.join(PORTABLE_PATHS.portableRoot, 'bin', 'docker')] : []),
+  ]);
+  requireOnlyKeys(workerFs, new Set([':root', ':minimal', ':tmpdir', 'glob_scan_max_depth', ...allowedRuntimePaths]), workerFsName);
+  for (const runtimePath of allowedRuntimePaths) if (workerFs.has(runtimePath)) requireValue(workerFs, runtimePath, 'read', workerFsName);
   validateWorkspaceRules(sections, 'neon-worker', 'write');
 
   const readonlyFsName = `${readonly}.filesystem`;
@@ -116,7 +127,8 @@ export function validateCodexPermissionProfiles(text) {
   requireValue(readonlyFs, ':root', 'deny', readonlyFsName);
   requireValue(readonlyFs, ':minimal', 'read', readonlyFsName);
   if (readonlyFs.has(':tmpdir') && readonlyFs.get(':tmpdir') !== 'read') throw new Error('The neon-readonly profile may not write to temporary directories.');
-  requireOnlyKeys(readonlyFs, new Set([':root', ':minimal', ':tmpdir', 'glob_scan_max_depth']), readonlyFsName);
+  requireOnlyKeys(readonlyFs, new Set([':root', ':minimal', ':tmpdir', 'glob_scan_max_depth', ...allowedRuntimePaths]), readonlyFsName);
+  for (const runtimePath of allowedRuntimePaths) if (readonlyFs.has(runtimePath)) requireValue(readonlyFs, runtimePath, 'read', readonlyFsName);
   validateWorkspaceRules(sections, 'neon-readonly', 'read');
 
   const workerNetworkName = `${worker}.network`;
@@ -151,6 +163,26 @@ export function configuredMcpServers(text) {
     names.add(name);
   }
   return [...names];
+}
+
+export function mcpServerEnabled(text, serverName) {
+  let inServer = false;
+  for (const raw of String(text || '').split(/\r?\n/)) {
+    const line = raw.trim();
+    const header = line.match(/^\[([^\]]+)\]\s*(?:#.*)?$/);
+    if (header) {
+      const mcp = header[1].match(/^mcp_servers\.("(?:\\.|[^"\\])*"|[^.]+)$/);
+      let name = null;
+      try { name = mcp ? (mcp[1].startsWith('"') ? decodeQuoted(mcp[1]) : mcp[1]) : null; } catch {}
+      inServer = name === serverName;
+      continue;
+    }
+    if (inServer) {
+      const enabled = line.match(/^enabled\s*=\s*(true|false)\s*(?:#.*)?$/);
+      if (enabled) return enabled[1] === 'true';
+    }
+  }
+  return true;
 }
 
 export function mcpEnabledOverride(name) {

@@ -1,5 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { readRuntimeConfig, writeRuntimeConfig } from './config-runtime.mjs';
 
@@ -102,6 +104,13 @@ export function resolvePortablePaths(startFile = fileURLToPath(import.meta.url))
 
 export const PORTABLE_PATHS = resolvePortablePaths(fileURLToPath(new URL('./codex-runner.mjs', import.meta.url)));
 loadPortableDotEnv(PORTABLE_PATHS.envFilePath);
+// CODEX_HOME may already point at a role-filtered profile when the MCP server
+// starts. Keep the portable source home separate so tester profiles can derive
+// their narrowly allowed BrowserOS entry from the canonical config.
+const configuredCodexHome = process.env.PORTABLE_CODEX_HOME;
+if (configuredCodexHome && fs.existsSync(configuredCodexHome)) {
+  PORTABLE_PATHS.portableCodexHome = path.resolve(configuredCodexHome);
+}
 export const RUNTIME_CONFIG = PORTABLE_PATHS.portableRoot
   ? writeRuntimeConfig(PORTABLE_PATHS.portableRoot, process.env)
   : readRuntimeConfig(process.cwd());
@@ -111,6 +120,84 @@ if (!process.env.CODEX_HOME) {
   } else if (PORTABLE_PATHS.portableCodexHome) {
     process.env.CODEX_HOME = PORTABLE_PATHS.portableCodexHome;
   }
+}
+
+export function resolveCodexHomeForProfile(profileName, cwd = null, options = {}) {
+  if (!['neon-worker', 'neon-readonly', ':danger-full-access'].includes(profileName)) throw new Error(`Unsupported Codex permission profile: ${profileName}`);
+  const sourceHome = PORTABLE_PATHS.portableCodexHome || process.env.CODEX_HOME;
+  const portableRoot = PORTABLE_PATHS.portableRoot;
+  if (profileName === ':danger-full-access') return sourceHome || null;
+  const allowedMcpServers = [...new Set(Array.isArray(options.allowedMcpServers) ? options.allowedMcpServers.map(String) : [])].sort();
+  const supportedMcpServers = new Set(['codex-worker', 'browseros-neo']);
+  if (allowedMcpServers.some((name) => !supportedMcpServers.has(name))) throw new Error('Unsupported MCP server in autonomous Codex profile.');
+  if (!sourceHome || !portableRoot) {
+    if (allowedMcpServers.length) throw new Error('Cannot isolate MCP servers without the portable CODEX_HOME.');
+    return sourceHome || null;
+  }
+  let gitCommonDir = null;
+  if (cwd) {
+    const result = spawnSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd, encoding: 'utf8', timeout: 3000, windowsHide: true });
+    if (result.status === 0 && result.stdout.trim()) gitCommonDir = path.resolve(cwd, result.stdout.trim());
+  }
+  const profileKey = crypto.createHash('sha256')
+    .update([gitCommonDir || path.resolve(cwd || portableRoot), profileName, allowedMcpServers.join(',')].join('\0'))
+    .digest('hex').slice(0, 16);
+  const targetHome = path.join(portableRoot, '.neon', 'codex-profiles', profileName, profileKey);
+  fs.mkdirSync(targetHome, { recursive: true, mode: 0o700 });
+  try { fs.chmodSync(path.dirname(targetHome), 0o700); fs.chmodSync(targetHome, 0o700); } catch {}
+
+  const configPath = path.join(sourceHome, 'config.toml');
+  if (fs.existsSync(configPath)) {
+    const source = fs.readFileSync(configPath, 'utf8');
+    const lines = source.split(/\r?\n/);
+    const filtered = [];
+    let section = '';
+    let excludedServer = false;
+    for (const originalLine of lines) {
+      const line = originalLine;
+      const header = line.match(/^\s*\[([^\]]+)\]\s*(?:#.*)?$/);
+      if (header) {
+        section = header[1];
+        const mcp = section.match(/^mcp_servers\.(?:"([^"]+)"|([^\.]+))/);
+        excludedServer = Boolean(mcp && !allowedMcpServers.includes(mcp[1] || mcp[2]));
+      }
+      if (excludedServer) continue;
+      if (!section && /^\s*default_permissions\s*=/.test(line)) {
+        filtered.push(`default_permissions = "${profileName}"`);
+      } else {
+        filtered.push(line);
+      }
+    }
+    let nextConfig = filtered.join('\n');
+    if (gitCommonDir) {
+      const fsSection = `[permissions.${profileName}.filesystem]`;
+      if (nextConfig.includes(fsSection)) nextConfig = nextConfig.replace(fsSection, `${fsSection}\n${JSON.stringify(gitCommonDir)} = "read"`);
+    }
+    const targetConfig = path.join(targetHome, 'config.toml');
+    let currentConfig = '';
+    try { currentConfig = fs.readFileSync(targetConfig, 'utf8'); } catch {}
+    if (currentConfig !== nextConfig) {
+      const temporary = `${targetConfig}.${process.pid}.tmp`;
+      fs.writeFileSync(temporary, nextConfig, { mode: 0o600 });
+      fs.renameSync(temporary, targetConfig);
+    }
+    try { fs.chmodSync(targetConfig, 0o600); } catch {}
+  }
+
+  for (const name of ['auth.json', 'models_cache.json']) {
+    const source = path.join(sourceHome, name);
+    const target = path.join(targetHome, name);
+    if (!fs.existsSync(source)) continue;
+    try {
+      const current = fs.lstatSync(target);
+      if (current.isSymbolicLink() && fs.readlinkSync(target) === source) continue;
+      fs.rmSync(target, { recursive: true, force: true });
+    } catch {}
+    try { fs.symlinkSync(source, target); } catch {
+      try { fs.copyFileSync(source, target, fs.constants.COPYFILE_FICLONE); fs.chmodSync(target, 0o600); } catch {}
+    }
+  }
+  return targetHome;
 }
 
 export const DEFAULT_MODEL = process.env.CODEX_DEFAULT_MODEL || 'gpt-6-luna';
@@ -129,7 +216,7 @@ export const DEFAULT_SANDBOX = VALID_SANDBOXES.has(rawDefaultSandbox)
   : 'workspace-write';
 export const DEFAULT_MAX_CONCURRENCY = Math.min(
   4,
-  Math.max(1, Number(process.env.CODEX_MAX_CONCURRENCY) || 3)
+  Math.max(1, Number(RUNTIME_CONFIG.CODEX_MAX_CONCURRENCY) || 4)
 );
 export const DEFAULT_AUTO_ROTATE_TOKENS = Math.max(
   32_000,
@@ -213,6 +300,27 @@ export const DISABLED_BLOAT_FEATURES = [
   'in_app_local_automation',
   'in_app_voice',
 ];
+
+export function buildCodexSessionArgs({
+  model = DEFAULT_MODEL,
+  reasoningEffort = DEFAULT_REASONING_EFFORT,
+  approvalPolicy = DEFAULT_APPROVAL_POLICY,
+  autonomousSession = false,
+  leanMode = false,
+} = {}) {
+  const args = [
+    '-m', String(model),
+    '-c', 'model_reasoning_effort="' + reasoningEffort + '"',
+    '-c', 'model_reasoning_summary="none"',
+    '-c', 'hide_agent_reasoning=true',
+    '-c', 'suppress_unstable_features_warning=true',
+    '-c', 'notify=[]',
+    '-c', 'approval_policy="' + approvalPolicy + '"',
+  ];
+  if (autonomousSession) args.push('-c', 'web_search="disabled"');
+  if (leanMode) for (const feature of DISABLED_BLOAT_FEATURES) args.push('--disable', feature);
+  return args;
+}
 
 export function checkDangerousCommand(command) {
   if (!command || typeof command !== 'string') return null;

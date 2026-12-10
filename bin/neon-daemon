@@ -4,14 +4,15 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_MODEL, DEFAULT_REASONING_EFFORT, DISABLED_BLOAT_FEATURES, PORTABLE_PATHS, RUNTIME_CONFIG } from '../plugins/codex-executor/server/runner-config.mjs';
+import { buildCodexSessionArgs, DEFAULT_MODEL, DEFAULT_REASONING_EFFORT, PORTABLE_PATHS, resolveCodexHomeForProfile, RUNTIME_CONFIG } from '../plugins/codex-executor/server/runner-config.mjs';
 import { StateStore } from '../plugins/codex-executor/server/state-store.mjs';
 import { readAutonomyCharter } from '../plugins/codex-executor/server/autonomy-charter.mjs';
 import { tryAcquireFileLock } from '../plugins/codex-executor/server/runtime-lock.mjs';
 import { redactSecrets } from '../plugins/codex-executor/server/process-exec.mjs';
 import { killProcessTree } from '../plugins/codex-executor/server/runner-utils.mjs';
 import { captureProcessIdentity, processIdentityMatches, processIsAlive } from '../plugins/codex-executor/server/process-identity.mjs';
-import { configuredMcpServers, mcpEnabledOverride, validateCodexPermissionProfiles } from '../plugins/codex-executor/server/codex-profile-guard.mjs';
+import { configuredMcpServers, validateCodexPermissionProfiles } from '../plugins/codex-executor/server/codex-profile-guard.mjs';
+import { ensureBrowserOS, runFrameworkPreflight } from '../plugins/codex-executor/server/preflight.mjs';
 
 const root = PORTABLE_PATHS.portableRoot || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const argv = process.argv.slice(2);
@@ -42,6 +43,7 @@ const projectCodexConfig = path.join(project, '.codex', 'config.toml');
 if (fs.existsSync(projectCodexConfig)) throw new Error('Autonomous mode refuses project-local .codex/config.toml because it can override the runtime security profile. Move needed settings to the isolated framework config or remove this file.');
 const configuredMcpNames = configuredMcpServers(codexConfig);
 if (!configuredMcpNames.includes('codex-worker')) throw new Error('The codex-worker MCP server is missing from the isolated Codex configuration. Run ./install.sh --sync-config.');
+const orchestratorCodexHome = resolveCodexHomeForProfile('neon-readonly', project, { allowedMcpServers: ['codex-worker'] });
 
 const stateDir = path.join(root, '.neon');
 const stateStore = new StateStore(stateDir);
@@ -60,14 +62,27 @@ const finalizeReserveMs = Number(RUNTIME_CONFIG.NEON_SESSION_FINALIZE_RESERVE_SE
 const minimumWaveMs = Math.min(1500, Math.max(15, Number(RUNTIME_CONFIG.NEON_WORKER_TIMEOUT_SEC))) * 2 * 1000;
 const maxDrainMs = Math.max(30_000, Math.min(1500, Number(RUNTIME_CONFIG.NEON_WORKER_TIMEOUT_SEC)) * 1000 + 10_000);
 const maxRunMs = Number(RUNTIME_CONFIG.NEON_ORCHESTRATOR_RUN_TIMEOUT_SEC) * 1000;
+const retryBaseMs = Math.max(5_000, Number(RUNTIME_CONFIG.NEON_ORCHESTRATOR_RETRY_BASE_SEC || 30) * 1000);
+const retryMaxMs = Math.max(retryBaseMs, Number(RUNTIME_CONFIG.NEON_ORCHESTRATOR_RETRY_MAX_SEC || 300) * 1000);
 const promptPath = path.join(root, 'prompt_orchestrator.md');
 const orchestratorSchemaPath = path.join(root, 'plugins', 'codex-executor', 'prompts', 'orchestrator-output-schema.json');
 const frameworkInstructions = fs.readFileSync(promptPath, 'utf8');
 const safeEnv = {
-  PATH: `${path.join(root, 'bin')}:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`,
+  PATH: [...new Set([
+    path.join(root, 'bin'),
+    path.dirname(codexBin),
+    ...(process.env.PATH || '').split(path.delimiter).filter((entry) => {
+      if (!entry || !path.isAbsolute(entry)) return false;
+      try { return fs.statSync(entry).isDirectory(); } catch { return false; }
+    }),
+    '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin',
+  ])].join(path.delimiter),
   HOME: process.env.HOME || '',
-  CODEX_HOME: PORTABLE_PATHS.portableCodexHome || process.env.CODEX_HOME || '',
+  CODEX_HOME: orchestratorCodexHome || PORTABLE_PATHS.portableCodexHome || process.env.CODEX_HOME || '',
+  PORTABLE_CODEX_HOME: PORTABLE_PATHS.portableCodexHome || process.env.PORTABLE_CODEX_HOME || '',
   PORTABLE_ROOT: root,
+  NEON_BROWSEROS_MCP_URL: process.env.NEON_BROWSEROS_MCP_URL || '',
+  NEON_BROWSEROS_LAUNCH_BIN: process.env.NEON_BROWSEROS_LAUNCH_BIN || '',
   LANG: process.env.LANG || 'C.UTF-8',
   TERM: process.env.TERM || 'dumb',
   ...Object.fromEntries(Object.entries(RUNTIME_CONFIG).filter(([key]) => /^(?:NEON|CODEX)_/.test(key))),
@@ -202,6 +217,9 @@ function makePrompt(state, runId, checkpoint) {
     completed_waves: Number(state.completed_waves || 0),
     orchestrator_status: state.orchestrator_status,
     next_orchestrator_due_at: state.next_orchestrator_due_at,
+    preflight_status: state.preflight_status || null,
+    preflight_error: state.preflight_error || null,
+    host_profile: state.preflight_profile || null,
     active_jobs: Object.entries(state.jobs || {}).filter(([, job]) => job.status === 'running').map(([id, job]) => ({ id, lane: job.lane || null, heartbeat_at: job.heartbeat_at || null })),
     charter_sha256: state.session_charter_sha256,
   };
@@ -250,6 +268,7 @@ async function runOrchestrator(state) {
   const runId = `${Date.now().toString(36)}-${runSerial}`;
   const logFile = path.join(logsDir, `${runId}.jsonl`);
   const lastMessage = path.join(logsDir, `${runId}.last.txt`);
+  let stderrTail = '';
   const runTimeout = Math.min(maxRunMs, Math.max(1_000, remainingMs(state) - finalizeReserveMs));
   const checkpointResult = spawnSync(path.join(root, 'bin', 'neon-loop-checkpoint'), [project, '--json'], { cwd: root, env: safeEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, timeout: 15_000, maxBuffer: 2 * 1024 * 1024 });
   if (checkpointResult.status !== 0) {
@@ -258,15 +277,15 @@ async function runOrchestrator(state) {
   }
   const checkpoint = redactSecrets(String(checkpointResult.stdout || '').slice(0, 24_000));
   const args = [
-    'exec', '-m', DEFAULT_MODEL,
-    '-c', `model_reasoning_effort="${DEFAULT_REASONING_EFFORT}"`,
-    '-c', 'approval_policy="never"',
-    '-c', 'default_permissions="neon-readonly"',
-    '-c', 'web_search="disabled"',
+    'exec', ...buildCodexSessionArgs({
+      model: DEFAULT_MODEL,
+      reasoningEffort: DEFAULT_REASONING_EFFORT,
+      approvalPolicy: 'never',
+      autonomousSession: true,
+      leanMode: true,
+    }),
     '-C', project, '--skip-git-repo-check', '--json', '--output-schema', orchestratorSchemaPath, '-o', lastMessage, '-',
   ];
-  for (const feature of DISABLED_BLOAT_FEATURES) args.push('--disable', feature);
-  for (const server of configuredMcpNames) if (server !== 'codex-worker') args.push('-c', mcpEnabledOverride(server));
   setState({ orchestrator_status: 'running', orchestrator_run_id: runId, orchestrator_started_at: nowIso(), orchestrator_log: logFile, orchestrator_error: null });
   await new Promise((resolve) => {
     charterWatchTimer = setInterval(() => {
@@ -280,15 +299,18 @@ async function runOrchestrator(state) {
     }, 1000);
     charterWatchTimer.unref();
     child = spawn(codexBin, args, { cwd: project, env: safeEnv, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    child.once('spawn', () => {
+      if (!stateStore.read().session_started_at) setState({ session_started_at: nowIso(), session_started_reason: 'codex_orchestrator_spawn' });
+    });
     setState({ orchestrator_pid: child.pid || null, orchestrator_process_group: process.platform === 'win32' ? null : child.pid || null, orchestrator_process_identity: captureProcessIdentity(child.pid) });
     child.stdout.on('data', (b) => appendLog(logFile, b.toString()));
-    child.stderr.on('data', (b) => appendLog(logFile, b.toString()));
+    child.stderr.on('data', (b) => { const chunk = redactSecrets(b.toString()); stderrTail = `${stderrTail}${chunk}`.slice(-4000); appendLog(logFile, b.toString()); });
     child.on('error', (err) => { if (charterWatchTimer) clearInterval(charterWatchTimer); charterWatchTimer = null; setState({ orchestrator_status: 'failed', orchestrator_pid: null, orchestrator_process_group: null, orchestrator_process_identity: null, orchestrator_error: err.message, orchestrator_finished_at: nowIso() }); child = null; resolve(); });
     child.on('close', (code, signal) => {
       clearTimeout(runTimer); runTimer = null; if (charterWatchTimer) clearInterval(charterWatchTimer); charterWatchTimer = null; child = null;
       let output = '';
       try { fs.chmodSync(lastMessage, 0o600); output = fs.readFileSync(lastMessage, 'utf8').slice(-4000); } catch {}
-      const patch = { orchestrator_status: code === 0 ? 'completed' : (stop ? 'interrupted' : 'failed'), orchestrator_pid: null, orchestrator_process_group: null, orchestrator_process_identity: null, orchestrator_exit_code: code, orchestrator_signal: signal, orchestrator_finished_at: nowIso(), orchestrator_last_message: redactSecrets(output), orchestrator_error: code === 0 ? null : `Codex exited ${code ?? signal ?? 'unknown'}` };
+      const patch = { orchestrator_status: code === 0 ? 'completed' : (stop ? 'interrupted' : 'failed'), orchestrator_pid: null, orchestrator_process_group: null, orchestrator_process_identity: null, orchestrator_exit_code: code, orchestrator_signal: signal, orchestrator_finished_at: nowIso(), orchestrator_last_message: redactSecrets(output), orchestrator_error: code === 0 ? null : `Codex exited ${code ?? signal ?? 'unknown'}${stderrTail.trim() ? `: ${stderrTail.trim().slice(-3000)}` : ''}` };
       const live = stateStore.read();
       if (live.session_status === 'complete' || live.session_status === 'blocked') {
         setState({ ...patch, orchestrator_failure_streak: 0 });
@@ -320,7 +342,7 @@ async function main() {
       return processIsAlive(Number(job.pid));
     });
     if (jobsActive) throw new Error('Cannot reset session while jobs are active.');
-    stateStore.update((s) => ({ ...s, state: 'IDLE', jobs: {}, session_started_at: nowIso(), session_project: project, session_charter_sha256: charterState.digest, session_charter: charterState.normalized, session_status: 'running', next_orchestrator_due_at: nowIso(), completed_waves: 0, halt_reason: null, drain_started_at: null, session_acceptance_verified_at: null, session_acceptance_verified_wave: null, orchestrator_status: null, orchestrator_pid: null, orchestrator_process_group: null, orchestrator_process_identity: null }));
+    stateStore.update((s) => ({ ...s, state: 'IDLE', jobs: {}, session_started_at: null, session_created_at: nowIso(), session_project: project, session_charter_sha256: charterState.digest, session_charter: charterState.normalized, session_status: 'running', next_orchestrator_due_at: nowIso(), completed_waves: 0, halt_reason: null, drain_started_at: null, session_acceptance_verified_at: null, session_acceptance_verified_wave: null, orchestrator_status: null, orchestrator_pid: null, orchestrator_process_group: null, orchestrator_process_identity: null }));
   } else if (initial.session_project && initial.session_project !== project && remainingMs(initial) > 0) {
     throw new Error(`Active session belongs to ${initial.session_project}; finish or explicitly reset it before selecting another project.`);
   } else if (['complete', 'blocked'].includes(initial.session_status) && !reset) {
@@ -342,7 +364,25 @@ async function main() {
       stateStore.update((s) => ({ ...s, state: 'HALTED_BUDGET', session_status: 'draining', drain_started_at: s.drain_started_at || nowIso(), halt_reason: 'session_budget_reached', orchestrator_status: s.orchestrator_status === 'running' ? 'interrupted' : s.orchestrator_status, orchestrator_pid: null, orchestrator_process_group: null, orchestrator_process_identity: null }));
     }
   } else if (!initial.session_started_at) {
-    stateStore.update((s) => ({ ...s, state: 'IDLE', session_started_at: nowIso(), session_project: project, session_charter_sha256: charterState.digest, session_charter: charterState.normalized, session_status: 'running', next_orchestrator_due_at: nowIso(), completed_waves: 0, orchestrator_status: null }));
+    if (initial.orchestrator_status === 'running') await stopOrchestratorIfActive(initial);
+    await stopActiveJobsAndWait('controller_recovery_before_codex_spawn');
+    const recovered = stateStore.read();
+    const orphaned = Object.entries(recovered.jobs || {}).filter(([, job]) => job.status === 'orphaned_unverified');
+    if (recovered.session_status === 'blocked' || orphaned.length) {
+      const evidence = orphaned.map(([id, job]) => `${id}:pid=${job.pid}`).join(', ');
+      setState({
+        state: 'HALTED_ERROR', session_status: 'blocked', halt_reason: 'unverified_pre_spawn_process', blocked_at: nowIso(),
+        orchestrator_decision: 'blocked',
+        orchestrator_blocker: 'A prior process from the pre-start window could not be safely stopped.',
+        orchestrator_prerequisite: 'Inspect the recorded PID and confirm the process has exited.',
+        orchestrator_resume_condition: 'After confirming all prior processes have stopped, review the project state and explicitly reset the session.',
+        orchestrator_blocker_evidence: evidence || recovered.orchestrator_blocker_evidence || 'orchestrator process identity could not be verified',
+      });
+      const handoff = spawnSync(path.join(root, 'bin', 'neon-handoff'), [project, '--reason', 'unverified_pre_spawn_process', '--json'], { cwd: root, env: safeEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, timeout: 20_000 });
+      console.log(JSON.stringify({ status: 'BLOCKED_RECOVERY', project, handoff: handoff.status === 0 }));
+      return;
+    }
+    stateStore.update((s) => ({ ...s, state: 'IDLE', session_started_at: null, session_created_at: nowIso(), session_project: project, session_charter_sha256: charterState.digest, session_charter: charterState.normalized, session_status: 'running', next_orchestrator_due_at: nowIso(), completed_waves: 0, orchestrator_status: null }));
   } else {
     if (initial.session_charter_sha256 !== charterState.digest) {
       setState({ state: 'HALTED_ERROR', session_status: 'blocked', halt_reason: 'charter_changed_during_session', blocked_at: nowIso() });
@@ -359,7 +399,40 @@ async function main() {
         setState({ orchestrator_status: 'interrupted', orchestrator_pid: null, orchestrator_process_group: null, orchestrator_process_identity: null, orchestrator_error: 'Controller restarted during an orchestrator run.', next_orchestrator_due_at: nowIso() });
       }
     }
-    else if (!initial.next_orchestrator_due_at) setState({ next_orchestrator_due_at: nowIso() });
+    else if (!initial.next_orchestrator_due_at || initial.orchestrator_status === 'failed') setState({ next_orchestrator_due_at: nowIso() });
+  }
+
+  if (stateStore.read().session_status === 'running') {
+    try {
+      const preflight = runFrameworkPreflight(project, root);
+      const browser = await ensureBrowserOS({
+        required: preflight.browser.required,
+        configured: preflight.browser.configured,
+        projectDir: project,
+      });
+      stateStore.update((s) => ({
+        ...s,
+        preflight_status: 'ready',
+        preflight_checked_at: nowIso(),
+        preflight_error: null,
+        preflight_profile: {
+          host: preflight.project_profile.host,
+          project: preflight.project_profile.project,
+          tools: preflight.project_profile.tools,
+          container_backend: preflight.project_profile.container_backend,
+          codex_profiles: preflight.codex.profiles_checked,
+          browser,
+        },
+      }));
+    } catch (error) {
+      stateStore.update((s) => ({
+        ...s,
+        preflight_status: 'failed',
+        preflight_checked_at: nowIso(),
+        preflight_error: redactSecrets(error instanceof Error ? error.message : String(error)),
+      }));
+      throw error;
+    }
   }
 
   while (!stop) {
@@ -423,7 +496,11 @@ async function main() {
       const after = stateStore.read();
       if (after.session_status === 'complete' || after.session_status === 'blocked') continue;
       const finishedWave = after.wave_completed_at && after.wave_completed_at !== after.last_daemon_wave_observed_at;
-      setState({ next_orchestrator_due_at: new Date(finishedWave ? Date.now() : Date.now() + intervalMs).toISOString(), last_daemon_wave_observed_at: finishedWave ? after.wave_completed_at : after.last_daemon_wave_observed_at });
+      const failures = Number(after.orchestrator_failure_streak || 0);
+      const retryDelay = after.orchestrator_status === 'failed' && failures > 0
+        ? Math.min(retryMaxMs, retryBaseMs * (2 ** Math.min(failures - 1, 10)))
+        : intervalMs;
+      setState({ next_orchestrator_due_at: new Date(finishedWave ? Date.now() : Date.now() + retryDelay).toISOString(), last_daemon_wave_observed_at: finishedWave ? after.wave_completed_at : after.last_daemon_wave_observed_at });
       if (once) return;
       continue;
     }

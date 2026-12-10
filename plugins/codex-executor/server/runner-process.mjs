@@ -136,7 +136,14 @@ export class RunnerProcess extends RunnerScopes {
       failureActions: [],
       lastGitDiffAt: null,
     };
-    this.stateStore.heartbeat(jobId,{status:'running',lane:opts.laneName,cwd:opts.cwd,started_at:new Date().toISOString()});
+    this.stateStore.heartbeat(jobId,{
+      status:'running',
+      role:opts.secretProfile==='tester'?'tester':opts.sandbox==='read-only'?'auditor':'worker',
+      lane:opts.laneName,
+      parent_job_id:opts.parentJobId||null,
+      cwd:opts.cwd,
+      started_at:new Date().toISOString(),
+    });
 
     if (job.trackLane) {
       this.activeLanes.set(opts.laneKey, jobId);
@@ -150,7 +157,15 @@ export class RunnerProcess extends RunnerScopes {
 
     const child = spawn(binary, args, {
       cwd: opts.cwd,
-      env: workerEnvironment({ ...opts, cacheDir }),
+      env: workerEnvironment({
+        ...opts,
+        cacheDir,
+        codexHome: C.resolveCodexHomeForProfile(
+          opts.sandbox === 'read-only' ? 'neon-readonly' : opts.sandbox === 'danger-full-access' ? ':danger-full-access' : 'neon-worker',
+          opts.cwd,
+          { allowedMcpServers: opts.enableBrowserOS === true && opts.secretProfile === 'tester' ? ['browseros-neo'] : [] },
+        ),
+      }),
       stdio: ['pipe', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
       windowsHide: true,
@@ -273,7 +288,7 @@ export class RunnerProcess extends RunnerScopes {
       if(failure&&Date.now()-job.progressWatchdog.changedAt>=MAX_NO_PROGRESS_MS){job.guardState.loopDetected=true;job.status='failed_no_progress';job.loopResult=failure;job.errors.push(JSON.stringify(failure));terminateProcessGroup(child.pid,'SIGTERM');setTimeout(()=>terminateProcessGroup(child.pid,'SIGKILL'),1500).unref();}
     },Math.max(1000,Math.min(15_000,Number(RUNTIME_CONFIG.CODEX_PROGRESS_CHECK_INTERVAL_SEC||300)*1000)));
     job.noProgressTimer.unref();
-    job.heartbeatTimer=setInterval(()=>this.stateStore.heartbeat(jobId,{status:job.status,lane:job.laneName,cwd:job.cwd}),Number(RUNTIME_CONFIG.NEON_HEARTBEAT_SEC||60)*1000);
+    job.heartbeatTimer=setInterval(()=>this.stateStore.heartbeat(jobId,{status:job.status,role:opts.secretProfile==='tester'?'tester':opts.sandbox==='read-only'?'auditor':'worker',lane:job.laneName,parent_job_id:opts.parentJobId||null,cwd:job.cwd}),Number(RUNTIME_CONFIG.NEON_HEARTBEAT_SEC||60)*1000);
     job.heartbeatTimer.unref();
 
     job.timeoutTimer = setTimeout(() => {
