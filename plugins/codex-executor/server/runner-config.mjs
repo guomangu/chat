@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { readRuntimeConfig, writeRuntimeConfig } from './config-runtime.mjs';
+import { BROWSEROS_AUTONOMOUS_TOOLS, normalizeLocalBrowserOrigin } from './browser-policy.mjs';
 
 export const VALID_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
 export const VALID_SANDBOXES = new Set(['read-only', 'workspace-write', 'danger-full-access']);
@@ -130,6 +131,8 @@ export function resolveCodexHomeForProfile(profileName, cwd = null, options = {}
   const allowedMcpServers = [...new Set(Array.isArray(options.allowedMcpServers) ? options.allowedMcpServers.map(String) : [])].sort();
   const supportedMcpServers = new Set(['codex-worker', 'browseros-neo']);
   if (allowedMcpServers.some((name) => !supportedMcpServers.has(name))) throw new Error('Unsupported MCP server in autonomous Codex profile.');
+  const browserOrigin = allowedMcpServers.includes('browseros-neo') ? normalizeLocalBrowserOrigin(options.browserOrigin) : null;
+  if (allowedMcpServers.includes('browseros-neo') && !browserOrigin) throw new Error('BrowserOS may only be exposed with an exact loopback browser_origin from the autonomy charter.');
   if (!sourceHome || !portableRoot) {
     if (allowedMcpServers.length) throw new Error('Cannot isolate MCP servers without the portable CODEX_HOME.');
     return sourceHome || null;
@@ -140,7 +143,7 @@ export function resolveCodexHomeForProfile(profileName, cwd = null, options = {}
     if (result.status === 0 && result.stdout.trim()) gitCommonDir = path.resolve(cwd, result.stdout.trim());
   }
   const profileKey = crypto.createHash('sha256')
-    .update([gitCommonDir || path.resolve(cwd || portableRoot), profileName, allowedMcpServers.join(',')].join('\0'))
+    .update([gitCommonDir || path.resolve(cwd || portableRoot), profileName, allowedMcpServers.join(','), browserOrigin || ''].join('\0'))
     .digest('hex').slice(0, 16);
   const targetHome = path.join(portableRoot, '.neon', 'codex-profiles', profileName, profileKey);
   fs.mkdirSync(targetHome, { recursive: true, mode: 0o700 });
@@ -153,15 +156,22 @@ export function resolveCodexHomeForProfile(profileName, cwd = null, options = {}
     const filtered = [];
     let section = '';
     let excludedServer = false;
+    let browserServer = false;
     for (const originalLine of lines) {
       const line = originalLine;
-      const header = line.match(/^\s*\[([^\]]+)\]\s*(?:#.*)?$/);
+      const header = line.match(/^\s*\[\[?([^\]]+)\]\]?\s*(?:#.*)?$/);
       if (header) {
         section = header[1];
         const mcp = section.match(/^mcp_servers\.(?:"([^"]+)"|([^\.]+))/);
         excludedServer = Boolean(mcp && !allowedMcpServers.includes(mcp[1] || mcp[2]));
+        browserServer = Boolean(mcp && (mcp[1] || mcp[2]) === 'browseros-neo');
       }
-      if (excludedServer) continue;
+      if (excludedServer || section === 'hooks' || section.startsWith('hooks.')) continue;
+      if (browserServer && /^\s*(?:enabled_tools|disabled_tools)\s*=/.test(line)) continue;
+      if (header && browserServer) {
+        filtered.push(line, `enabled_tools = ${JSON.stringify(BROWSEROS_AUTONOMOUS_TOOLS)}`);
+        continue;
+      }
       if (!section && /^\s*default_permissions\s*=/.test(line)) {
         filtered.push(`default_permissions = "${profileName}"`);
       } else {
@@ -169,6 +179,27 @@ export function resolveCodexHomeForProfile(profileName, cwd = null, options = {}
       }
     }
     let nextConfig = filtered.join('\n');
+    if (browserOrigin) {
+      const outputLines = [];
+      let sectionName = '';
+      let sawFeatures = false;
+      let sawHookFeature = false;
+      for (const line of nextConfig.split('\n')) {
+        const header = line.match(/^\s*\[([^\]]+)\]\s*(?:#.*)?$/);
+        if (header) {
+          if (sectionName === 'features' && !sawHookFeature) outputLines.push('hooks = true');
+          sectionName = header[1];
+          if (sectionName === 'features') sawFeatures = true;
+        }
+        if (sectionName === 'features' && /^\s*hooks\s*=/.test(line)) {
+          outputLines.push('hooks = true');
+          sawHookFeature = true;
+        } else outputLines.push(line);
+      }
+      if (sectionName === 'features' && !sawHookFeature) outputLines.push('hooks = true');
+      if (!sawFeatures) outputLines.push('', '[features]', 'hooks = true');
+      nextConfig = outputLines.join('\n');
+    }
     if (gitCommonDir) {
       const fsSection = `[permissions.${profileName}.filesystem]`;
       if (nextConfig.includes(fsSection)) nextConfig = nextConfig.replace(fsSection, `${fsSection}\n${JSON.stringify(gitCommonDir)} = "read"`);
@@ -182,6 +213,22 @@ export function resolveCodexHomeForProfile(profileName, cwd = null, options = {}
       fs.renameSync(temporary, targetConfig);
     }
     try { fs.chmodSync(targetConfig, 0o600); } catch {}
+  }
+
+  const hooksPath = path.join(targetHome, 'hooks.json');
+  if (browserOrigin) {
+    const hookScript = path.join(PORTABLE_PATHS.pluginRoot, 'server', 'browser-origin-hook.mjs');
+    const shellQuote = (value) => "'" + String(value).replaceAll("'", "'\\''") + "'";
+    const hookCommand = `${shellQuote(process.execPath)} ${shellQuote(hookScript)}`;
+    const matcher = '^mcp__browseros-neo__(?:navigate|snapshot|read|grep|tabs)$';
+    const hooks = { hooks: {} };
+    for (const event of ['PreToolUse', 'PostToolUse']) {
+      hooks.hooks[event] = [{ matcher, hooks: [{ type: 'command', command: hookCommand, timeout: 3 }] }];
+    }
+    fs.writeFileSync(hooksPath, `${JSON.stringify(hooks, null, 2)}\n`, { mode: 0o600 });
+    try { fs.chmodSync(hooksPath, 0o600); } catch {}
+  } else {
+    try { fs.rmSync(hooksPath, { force: true }); } catch {}
   }
 
   for (const name of ['auth.json', 'models_cache.json']) {
@@ -307,6 +354,7 @@ export function buildCodexSessionArgs({
   approvalPolicy = DEFAULT_APPROVAL_POLICY,
   autonomousSession = false,
   leanMode = false,
+  bypassHookTrust = false,
 } = {}) {
   const args = [
     '-m', String(model),
@@ -318,6 +366,7 @@ export function buildCodexSessionArgs({
     '-c', 'approval_policy="' + approvalPolicy + '"',
   ];
   if (autonomousSession) args.push('-c', 'web_search="disabled"');
+  if (bypassHookTrust) args.push('--dangerously-bypass-hook-trust');
   if (leanMode) for (const feature of DISABLED_BLOAT_FEATURES) args.push('--disable', feature);
   return args;
 }

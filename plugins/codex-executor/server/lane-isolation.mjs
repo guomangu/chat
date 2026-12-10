@@ -58,6 +58,61 @@ export function removeWorktree(repo, worktree) {
   try { git(repo,['worktree','remove','--force',worktree.path]); } catch {}
   try { git(repo,['branch','-D',worktree.branch]); } catch {}
 }
+export function recoverStaleWorktrees(repo, worktreesDir) {
+  const root = path.resolve(worktreesDir);
+  const current = path.resolve(repo);
+  fs.mkdirSync(root, { recursive: true });
+  const lines = git(repo, ['worktree', 'list', '--porcelain']).split(/\r?\n/);
+  const entries = [];
+  let entry = null;
+  for (const line of [...lines, '']) {
+    if (!line) {
+      if (entry?.path) entries.push(entry);
+      entry = null;
+      continue;
+    }
+    if (line.startsWith('worktree ')) entry = { path: line.slice(9), branch: null };
+    else if (line.startsWith('branch ') && entry) entry.branch = line.slice(7).replace(/^refs\/heads\//, '');
+  }
+  const recovered = [];
+  const preserved = [];
+  const recoveryDir = path.join(path.dirname(root), 'recovery');
+  for (const candidate of entries) {
+    const target = path.resolve(candidate.path);
+    if (target === current || path.dirname(target) !== root || !path.basename(target).startsWith('w') || !candidate.branch?.startsWith('neon/w')) continue;
+    let status;
+    try { status = git(target, ['status', '--porcelain', '--untracked-files=all']); }
+    catch { preserved.push({ path: target, reason: 'worktree_unavailable' }); continue; }
+    if (status) {
+      preserved.push({ path: target, branch: candidate.branch, reason: 'uncommitted_changes' });
+      continue;
+    }
+    const merged = spawnSyncGitAncestor(repo, candidate.branch);
+    let bundle = null;
+    if (!merged) {
+      try {
+        fs.mkdirSync(recoveryDir, { recursive: true, mode: 0o700 });
+        const commit = git(repo, ['rev-parse', candidate.branch]).slice(0, 12);
+        const name = `${path.basename(target)}-${commit}.bundle`;
+        bundle = path.join(recoveryDir, name);
+        git(repo, ['bundle', 'create', bundle, candidate.branch]);
+        git(repo, ['bundle', 'verify', bundle]);
+      } catch {
+        try { fs.rmSync(bundle, { force: true }); } catch {}
+        preserved.push({ path: target, branch: candidate.branch, reason: 'recovery_bundle_failed' });
+        continue;
+      }
+    }
+    removeWorktree(repo, { path: target, branch: candidate.branch });
+    if (fs.existsSync(target)) preserved.push({ path: target, branch: candidate.branch, reason: 'cleanup_failed' });
+    else recovered.push({ path: target, branch: candidate.branch, ...(bundle ? { bundle } : {}) });
+  }
+  return { recovered, preserved };
+}
+function spawnSyncGitAncestor(repo, branch) {
+  try { execFileSync('git', ['merge-base', '--is-ancestor', branch, 'HEAD'], { cwd: repo, stdio: 'ignore', timeout: 10_000 }); return true; }
+  catch { return false; }
+}
 export function integrateLane(repo, branch, integrationBranch) {
   git(repo, ['checkout', integrationBranch]);
   try { git(repo, ['merge','--no-edit',branch]); return { passed: true }; }

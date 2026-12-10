@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { PORTABLE_PATHS } from './runner-config.mjs';
 
-const SENSITIVE_PATH_RULES = [
+export const SENSITIVE_PATH_RULES = [
   '**/.env', '**/.env.*', '**/*.env', '**/*.env.*', '**/.secrets/**',
   '**/.neon/**', '**/.codex/**', '**/credentials.json', '**/secrets.json',
   '**/credentials.yaml', '**/credentials.yml', '**/credentials.ini',
@@ -117,6 +117,7 @@ export function validateCodexPermissionProfiles(text) {
   const allowedRuntimePaths = new Set([
     ...(codexRuntimeRoot ? [codexRuntimeRoot] : []),
     ...(PORTABLE_PATHS.portableRoot ? [path.join(PORTABLE_PATHS.portableRoot, 'bin', 'docker')] : []),
+    ...(PORTABLE_PATHS.portableRoot ? [path.join(PORTABLE_PATHS.portableRoot, 'bin', 'podman')] : []),
   ]);
   requireOnlyKeys(workerFs, new Set([':root', ':minimal', ':tmpdir', 'glob_scan_max_depth', ...allowedRuntimePaths]), workerFsName);
   for (const runtimePath of allowedRuntimePaths) if (workerFs.has(runtimePath)) requireValue(workerFs, runtimePath, 'read', workerFsName);

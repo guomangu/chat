@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -7,12 +8,18 @@ import { LoopGuard, ZeroProgressWatchdog, normalizeAction } from './loop-guard.m
 import { archiveAndSummarize, redactSecrets } from './process-exec.mjs';
 import { buildRuntimeConfig } from './config-runtime.mjs';
 import { StateStore } from './state-store.mjs';
-import { validateOwnership, createIntegrationWorktree, finalizeIntegration, removeWorktree } from './lane-isolation.mjs';
+import { validateOwnership, commitOwnedChanges, createIntegrationWorktree, finalizeIntegration, recoverStaleWorktrees, removeWorktree } from './lane-isolation.mjs';
 import { appendLearnings, auditAiDocs, selectRelevantDocs } from './doc-gardener.mjs';
 import { runIsolatedBatch, runWavePipelineImpl } from './wave-pipeline.mjs';
 import { CodexRunner } from './codex-runner.mjs';
 import { runFrameworkPreflight } from './preflight.mjs';
 import { workerEnvironment } from './runner-utils.mjs';
+import { readAutonomyCharter } from './autonomy-charter.mjs';
+import { inspectContainerBackend, inspectProjectRequirements } from './project-profile.mjs';
+import { BROWSEROS_AUTONOMOUS_TOOLS, checkBrowserToolUse, normalizeLocalBrowserOrigin } from './browser-policy.mjs';
+import { pruneDeadWorkerCacheRoots } from './runner-process.mjs';
+import { PORTABLE_PATHS, resolveCodexHomeForProfile } from './runner-config.mjs';
+import { SENSITIVE_PATH_RULES } from './codex-profile-guard.mjs';
 
 export async function runRuntimeTests({tempRealDataDir,tempNonGitDir,tempWorkDir,tempIsolationRepo}) {
 const loopGuard = new LoopGuard();
@@ -37,6 +44,62 @@ const priorSecrets={GITHUB_TOKEN:process.env.GITHUB_TOKEN,NEON_TESTER_ADMIN_EMAI
 Object.assign(process.env,{GITHUB_TOKEN:'ghp_worker_secret',NEON_TESTER_ADMIN_EMAIL:'qa@example.test',NEON_TESTER_ADMIN_PASSWORD:'qa-password'});
 try { const workerEnv=workerEnvironment({});const testerEnv=workerEnvironment({secretProfile:'tester'});assert.equal(workerEnv.GITHUB_TOKEN,undefined);assert.equal(workerEnv.NEON_TESTER_ADMIN_PASSWORD,undefined);assert.equal(testerEnv.GITHUB_TOKEN,undefined);assert.equal(testerEnv.NEON_TESTER_ADMIN_EMAIL,'qa@example.test');assert.equal(testerEnv.NEON_TESTER_ADMIN_PASSWORD,'qa-password'); }
 finally { for(const [key,value] of Object.entries(priorSecrets))if(value===undefined)delete process.env[key];else process.env[key]=value; }
+const priorScopedEnv={NEON_BROWSER_ALLOWED_ORIGIN:process.env.NEON_BROWSER_ALLOWED_ORIGIN,NEON_BROWSER_GUARD_STATE:process.env.NEON_BROWSER_GUARD_STATE,NEON_CONTAINER_BACKEND:process.env.NEON_CONTAINER_BACKEND};
+Object.assign(process.env,{NEON_BROWSER_ALLOWED_ORIGIN:'http://evil.test',NEON_BROWSER_GUARD_STATE:'/tmp/evil-state',NEON_CONTAINER_BACKEND:'docker'});
+try {
+  const unscoped=workerEnvironment({});
+  const scoped=workerEnvironment({cacheDir:path.join(tempRealDataDir,'scoped-worker'),browserOrigin:'http://127.0.0.1:3000',containerBackend:'podman'});
+  assert.equal(unscoped.NEON_BROWSER_ALLOWED_ORIGIN,undefined);assert.equal(unscoped.NEON_BROWSER_GUARD_STATE,undefined);assert.equal(unscoped.NEON_CONTAINER_BACKEND,undefined);
+  assert.equal(scoped.NEON_BROWSER_ALLOWED_ORIGIN,'http://127.0.0.1:3000');assert.equal(scoped.NEON_CONTAINER_BACKEND,'podman');assert.ok(scoped.NEON_BROWSER_GUARD_STATE.endsWith('browser-origin.json'));
+} finally { for(const [key,value] of Object.entries(priorScopedEnv))if(value===undefined)delete process.env[key];else process.env[key]=value; }
+assert.equal(normalizeLocalBrowserOrigin('http://localhost:3000/'),'http://localhost:3000');
+assert.equal(normalizeLocalBrowserOrigin('https://example.com'),null);
+const browserState=path.join(tempRealDataDir,'browser-origin-state.json');
+const browserOrigin='http://127.0.0.1:3000';
+const browserTool=(name)=>`mcp__browseros-neo__${name}`;
+assert.equal(checkBrowserToolUse({toolName:browserTool('navigate'),toolInput:{url:browserOrigin+'/login'},expectedOrigin:browserOrigin}).allow,true);
+assert.equal(checkBrowserToolUse({toolName:browserTool('navigate'),toolInput:{url:'https://example.com'},expectedOrigin:browserOrigin}).allow,false);
+assert.equal(checkBrowserToolUse({toolName:browserTool('run'),toolInput:{script:'navigate external'},expectedOrigin:browserOrigin}).allow,false);
+assert.equal(checkBrowserToolUse({toolName:browserTool('tabs'),toolInput:{action:'list'},expectedOrigin:browserOrigin}).allow,false);
+assert.equal(checkBrowserToolUse({toolName:browserTool('tabs'),toolInput:{action:'new',url:browserOrigin+'/health'},expectedOrigin:browserOrigin}).allow,true);
+assert.equal(checkBrowserToolUse({toolName:browserTool('snapshot'),toolInput:{},expectedOrigin:browserOrigin,statePath:browserState}).allow,false);
+assert.equal(checkBrowserToolUse({toolName:browserTool('tabs'),toolInput:{action:'new',url:browserOrigin+'/health'},expectedOrigin:browserOrigin,statePath:browserState,event:'PostToolUse',toolResponse:{isError:false}}).allow,true);
+assert.equal(fs.readFileSync(browserState,'utf8').trim(),browserOrigin);
+assert.equal(checkBrowserToolUse({toolName:browserTool('snapshot'),toolInput:{},expectedOrigin:browserOrigin,statePath:browserState}).allow,true);
+const charterDir=path.join(tempRealDataDir,'charter-shape');fs.mkdirSync(charterDir,{recursive:true});
+const validCharter={version:1,objective:'Validate this project with autonomous workers.',acceptance_criteria:['The smoke check passes.'],verification_commands:{'The smoke check passes.':'node --version'},in_scope:['src'],out_of_scope:[],stopping_conditions:['Stop when the session budget is exhausted.'],environment:{required_tools:[],min_parallel_workers:1,browser:'auto'}};
+for(const required_tools of ['git',[7]]){
+  fs.writeFileSync(path.join(charterDir,'AUTONOMY_CHARTER.json'),JSON.stringify({...validCharter,environment:{...validCharter.environment,required_tools}}));
+  assert.throws(()=>readAutonomyCharter(charterDir),/required_tools must be an array/);
+}
+fs.writeFileSync(path.join(charterDir,'AUTONOMY_CHARTER.json'),JSON.stringify({...validCharter,environment:{...validCharter.environment,browser:'required',browser_origin:'https://example.com'}}));
+assert.throws(()=>readAutonomyCharter(charterDir),/browser_origin must be an exact/);
+const scanProject=path.join(tempRealDataDir,'scanner-truncation');fs.mkdirSync(path.join(scanProject,'src','nested'),{recursive:true});
+fs.writeFileSync(path.join(scanProject,'src','nested','marker.txt'),'marker');
+const scanResult=inspectProjectRequirements(scanProject,{environment:{},acceptance_criteria:[],verification_commands:{}},{maxEntries:100,maxDepth:1});
+assert.equal(scanResult.scan_truncated,true);
+console.log('PASS 0h: BrowserOS origin guard, strict charter types and truncated project scans fail closed');
+const fakeFramework=path.join(tempRealDataDir,'container-framework');const fakeBin=path.join(tempRealDataDir,'container-tools');
+fs.mkdirSync(path.join(fakeFramework,'bin'),{recursive:true});fs.mkdirSync(fakeBin,{recursive:true});
+fs.copyFileSync(path.join(PORTABLE_PATHS.portableRoot,'bin','docker'),path.join(fakeFramework,'bin','docker'));
+fs.writeFileSync(path.join(fakeBin,'docker'),'#!/bin/sh\nif [ "$1" = info ]; then [ "$DOCKER_ENGINE_UP" = yes ] && exit 0; exit 1; fi\nif [ "$1" = compose ]; then [ "$DOCKER_COMPOSE_UP" = yes ] && exit 0; exit 1; fi\necho docker\n');
+fs.writeFileSync(path.join(fakeBin,'podman'),'#!/bin/sh\nif [ "$1" = info ]; then [ "$PODMAN_ENGINE_UP" = yes ] && exit 0; exit 1; fi\nif [ "$1" = compose ]; then [ "$PODMAN_COMPOSE_UP" = yes ] && exit 0; exit 1; fi\necho podman\n');
+fs.chmodSync(path.join(fakeBin,'docker'),0o755);fs.chmodSync(path.join(fakeBin,'podman'),0o755);
+const priorContainerProbe={PATH:process.env.PATH,DOCKER_ENGINE_UP:process.env.DOCKER_ENGINE_UP,DOCKER_COMPOSE_UP:process.env.DOCKER_COMPOSE_UP,PODMAN_ENGINE_UP:process.env.PODMAN_ENGINE_UP,PODMAN_COMPOSE_UP:process.env.PODMAN_COMPOSE_UP};
+Object.assign(process.env,{PATH:fakeBin,DOCKER_ENGINE_UP:'no',DOCKER_COMPOSE_UP:'yes',PODMAN_ENGINE_UP:'yes',PODMAN_COMPOSE_UP:'yes'});
+try {
+  assert.equal(inspectContainerBackend(fakeFramework,true),'podman','Compose must select the live Podman engine when Docker only has a working CLI.');
+  process.env.DOCKER_ENGINE_UP='yes';
+  assert.equal(inspectContainerBackend(fakeFramework,true),'docker','A reachable Docker engine should be selected ahead of Podman.');
+  assert.equal(inspectContainerBackend(fakeFramework,true,true),'podman','Explicit Podman commands must select Podman even when Docker is also live.');
+  process.env.PODMAN_ENGINE_UP='no';
+  assert.equal(inspectContainerBackend(fakeFramework,true,true),null,'An explicit Podman requirement must not pass on Docker alone.');
+  process.env.DOCKER_ENGINE_UP='no';process.env.PODMAN_ENGINE_UP='no';
+  assert.equal(inspectContainerBackend(fakeFramework,false),null,'A client version without a reachable engine must not pass preflight.');
+  const shimResult=spawnSync(path.join(PORTABLE_PATHS.portableRoot,'bin','docker'),['version'],{encoding:'utf8',env:{...process.env,PATH:fakeBin+path.delimiter+'/usr/bin:/bin',NEON_CONTAINER_BACKEND:'podman',PODMAN_ENGINE_UP:'yes'}});
+  assert.equal(shimResult.status,0,shimResult.stderr);assert.match(shimResult.stdout,/podman/);
+} finally { for(const [key,value] of Object.entries(priorContainerProbe))if(value===undefined)delete process.env[key];else process.env[key]=value; }
+console.log('PASS 0i: container preflight and worker shim use one engine selection');
 const stateStore=new StateStore(path.join(tempRealDataDir,'state-test'));
 stateStore.transition('PREFLIGHT');stateStore.transition('ORCHESTRATOR_PLAN');stateStore.transition('WORKERS_RUNNING');
 stateStore.write({state:'WORKERS_RUNNING',jobs:{'job-a':{status:'running',heartbeat_at:new Date(0).toISOString()}}});
@@ -65,10 +128,58 @@ fs.writeFileSync(path.join(projectAiDocs,'INDEX.md'),'# Project notes\n\n`BEST_P
 fs.writeFileSync(path.join(projectAiDocs,'BEST_PRACTICES.md'),'# Best practices\n\nScope: `src/a.txt`\nUse the verified auth test command.\n');
 fs.writeFileSync(path.join(projectAiDocs,'domains','auth.md'),'# Auth\n\nScope: `src/a.txt`\nPreserve the auth route contract.\n');
 execFileSync('git',['add','.'],{cwd:tempIsolationRepo});execFileSync('git',['commit','-qm','base'],{cwd:tempIsolationRepo});
-const preflight=runFrameworkPreflight(tempIsolationRepo,path.resolve('plugins/codex-executor/../..'));
-assert.equal(preflight.ok,true);assert.equal(preflight.doc_curation_required,false);
+const preflightCodexHome=path.join(tempRealDataDir,'preflight-codex-home');fs.mkdirSync(preflightCodexHome,{recursive:true});
+const workspaceRules=(access)=>[`"." = "${access}"`,...SENSITIVE_PATH_RULES.map((rule)=>`${JSON.stringify(rule)} = "deny"`)].join('\n');
+const preflightConfig=[
+  '[features]','network_proxy = true',
+  '[permissions.neon-worker]','extends = ":workspace"',
+  '[permissions.neon-worker.filesystem]', '":root" = "deny"', '":minimal" = "read"', '":tmpdir" = "write"', 'glob_scan_max_depth = 8',
+  '[permissions.neon-worker.filesystem.":workspace_roots"]',workspaceRules('write'),
+  '[permissions.neon-worker.network]','enabled = true','allow_local_binding = false',
+  '[permissions.neon-worker.network.domains]','"localhost" = "allow"',
+  '[permissions.neon-readonly]','extends = ":read-only"',
+  '[permissions.neon-readonly.filesystem]', '":root" = "deny"', '":minimal" = "read"', 'glob_scan_max_depth = 8',
+  '[permissions.neon-readonly.filesystem.":workspace_roots"]',workspaceRules('read'),
+  '[permissions.neon-readonly.network]','enabled = false',
+  '[mcp_servers.codex-worker]','command = "node"',
+  '[mcp_servers.browseros-neo]','url = "http://127.0.0.1:9200/mcp"','enabled_tools = ["run", "act"]','disabled_tools = []',
+  '[hooks]','PreToolUse = "source hooks must not survive profile filtering"',
+].join('\n')+'\n';
+fs.writeFileSync(path.join(preflightCodexHome,'config.toml'),preflightConfig);
+const preflightFakeCodex=path.join(tempRealDataDir,'preflight-fake-codex');fs.writeFileSync(preflightFakeCodex,'#!/bin/sh\nif [ "$1" = "--strict-config" ] && [ "$2" = "--version" ]; then echo "codex test"; exit 0; fi\nif [ "$1" = "login" ] && [ "$2" = "status" ]; then exit 0; fi\nexit 2\n');fs.chmodSync(preflightFakeCodex,0o755);
+const priorPreflightEnv={CODEX_HOME:process.env.CODEX_HOME,CODEX_BIN:process.env.CODEX_BIN};
+const priorPortableCodexHome=PORTABLE_PATHS.portableCodexHome;
+PORTABLE_PATHS.portableCodexHome=preflightCodexHome;process.env.CODEX_HOME=preflightCodexHome;process.env.CODEX_BIN=preflightFakeCodex;
+const gitCommonDir=execFileSync('git',['rev-parse','--path-format=absolute','--git-common-dir'],{cwd:tempIsolationRepo,encoding:'utf8'}).trim();
+const testProfileDirs=[
+  ['neon-readonly',['codex-worker'],''],['neon-worker',[],''],['neon-worker',['browseros-neo'],browserOrigin],
+].map(([profile,servers,origin])=>{
+  const key=crypto.createHash('sha256').update([gitCommonDir,profile,servers.join(','),origin].join('\0')).digest('hex').slice(0,16);
+  return path.join(PORTABLE_PATHS.portableRoot,'.neon','codex-profiles',profile,key);
+});
+let preflight;
+try {
+  const browserProfileHome=resolveCodexHomeForProfile('neon-worker',tempIsolationRepo,{allowedMcpServers:['browseros-neo'],browserOrigin});
+  const browserProfileConfig=fs.readFileSync(path.join(browserProfileHome,'config.toml'),'utf8');
+  assert.deepEqual(BROWSEROS_AUTONOMOUS_TOOLS,['navigate','snapshot','read','grep','tabs']);
+  assert.match(browserProfileConfig,/enabled_tools = \["navigate","snapshot","read","grep","tabs"\]/);
+  assert.doesNotMatch(browserProfileConfig,/enabled_tools = \["run","act"\]|source hooks must not survive/);
+  const browserHooks=JSON.parse(fs.readFileSync(path.join(browserProfileHome,'hooks.json'),'utf8'));
+  for(const event of ['PreToolUse','PostToolUse']){
+    assert.equal(browserHooks.hooks[event][0].matcher,'^mcp__browseros-neo__(?:navigate|snapshot|read|grep|tabs)$');
+    assert.ok(browserHooks.hooks[event][0].hooks[0].command.includes('browser-origin-hook.mjs'));
+  }
+  assert.equal(fs.statSync(path.join(browserProfileHome,'hooks.json')).mode & 0o777,0o600);
+  preflight=runFrameworkPreflight(tempIsolationRepo,PORTABLE_PATHS.portableRoot);
+}
+finally {
+  PORTABLE_PATHS.portableCodexHome=priorPortableCodexHome;
+  for(const [key,value] of Object.entries(priorPreflightEnv))if(value===undefined)delete process.env[key];else process.env[key]=value;
+  for(const profileDir of testProfileDirs)fs.rmSync(profileDir,{recursive:true,force:true});
+}
+assert.equal(preflight.ok,true);assert.equal(preflight.doc_curation_required,false);assert.deepEqual(preflight.codex.profiles_checked.map(({role})=>role),['orchestrator','worker','tester']);
 fs.writeFileSync(path.join(tempIsolationRepo,'src','uncommitted.js'),'x');
-assert.throws(()=>runFrameworkPreflight(tempIsolationRepo,path.resolve('plugins/codex-executor/../..')),/Git tree must be clean/);
+assert.throws(()=>runFrameworkPreflight(tempIsolationRepo,PORTABLE_PATHS.portableRoot),/Git tree must be clean/);
 fs.rmSync(path.join(tempIsolationRepo,'src','uncommitted.js'));
 const integration=createIntegrationWorktree(tempIsolationRepo,path.join(tempRealDataDir,'worktrees'),'unit-wave');
 const laneTasks=['a','b','c'].map((id)=>({id,lane:`lane-${id}`,task:'write one file',allowed_paths:[`src/${id}.txt`],readonly_paths:['src/base.js']}));
@@ -81,21 +192,63 @@ for(const id of ['a','b','c'])assert.equal(fs.readFileSync(path.join(integration
 assert.equal(finalizeIntegration(tempIsolationRepo,integration.branch).passed,true);
 removeWorktree(tempIsolationRepo,integration);
 for(const id of ['a','b','c'])assert.ok(fs.existsSync(path.join(tempIsolationRepo,'src',`${id}.txt`)));
+const recoveryWorktrees=path.join(tempRealDataDir,'recovery-worktrees','session');
+const mergedStale=createIntegrationWorktree(tempIsolationRepo,recoveryWorktrees,'recovery-merged');
+fs.writeFileSync(path.join(mergedStale.path,'src','recovered-merged.txt'),'merged\n');
+assert.equal(commitOwnedChanges(mergedStale.path,['src/recovered-merged.txt']).passed,true);
+assert.equal(finalizeIntegration(tempIsolationRepo,mergedStale.branch).passed,true);
+const unmergedStale=createIntegrationWorktree(tempIsolationRepo,recoveryWorktrees,'recovery-unmerged');
+fs.writeFileSync(path.join(unmergedStale.path,'src','recovered-unmerged.txt'),'unmerged\n');
+assert.equal(commitOwnedChanges(unmergedStale.path,['src/recovered-unmerged.txt']).passed,true);
+const dirtyStale=createIntegrationWorktree(tempIsolationRepo,recoveryWorktrees,'recovery-dirty');
+fs.writeFileSync(path.join(dirtyStale.path,'src','pending-recovery.txt'),'keep me\n');
+const recovered= recoverStaleWorktrees(tempIsolationRepo,recoveryWorktrees);
+assert.equal(recovered.recovered.length,2);assert.equal(recovered.preserved.length,1);
+assert.ok(recovered.recovered.some(item=>item.path===mergedStale.path));
+const branchBundle=recovered.recovered.find(item=>item.path===unmergedStale.path)?.bundle;
+assert.ok(branchBundle&&fs.existsSync(branchBundle));execFileSync('git',['bundle','verify',branchBundle],{cwd:tempIsolationRepo,stdio:'ignore'});
+assert.ok(fs.existsSync(path.join(dirtyStale.path,'src','pending-recovery.txt')));
+removeWorktree(tempIsolationRepo,dirtyStale);
+console.log('PASS 0j: stale clean worktrees are removed or bundled; dirty work is preserved');
 const unsafeIntegration=createIntegrationWorktree(tempIsolationRepo,path.join(tempRealDataDir,'worktrees'),'unit-unsafe');
 const unsafeBatch=await runIsolatedBatch({async runBatch({tasks}){const task=tasks[0];fs.writeFileSync(path.join(task.cwd,'src/outside.js'),'unauthorized');return {status:'completed',summary:{total:1},results:[{id:task.id,lane:task.lane,report:{status:'completed',guard_audit:{passed:true},observed_evidence:{files_changed:[{path:'src/outside.js'}]}}}]};}},unsafeIntegration.path,path.join(tempRealDataDir,'worktrees'),'unit-unsafe',[{id:'unsafe',lane:'unsafe-lane',task:'edit only allowed file',allowed_paths:['src/allowed.js']}],{},()=>{});
 assert.equal(unsafeBatch.batch.status,'failed');assert.equal(unsafeBatch.batch.results[0].report.status,'guard_blocked');
 assert.ok(!fs.existsSync(path.join(unsafeIntegration.path,'src/outside.js')));removeWorktree(tempIsolationRepo,unsafeIntegration);
-const pipelineRunner={pluginRoot:path.resolve('plugins/codex-executor'),dataDir:path.join(tempRealDataDir,'pipeline-data'),jobsDir:path.join(tempRealDataDir,'pipeline-data','jobs'),jobs:new Map(),stateStore:new StateStore(path.join(tempRealDataDir,'pipeline-state')),
+const interruptedIntegration=createIntegrationWorktree(tempIsolationRepo,path.join(tempRealDataDir,'worktrees'),'unit-interrupted');
+const interruptedEvents=[];
+await assert.rejects(()=>runIsolatedBatch({async runBatch({tasks}){fs.writeFileSync(path.join(tasks[0].cwd,'src/pending-worker-change.txt'),'preserve this\n');throw new Error('simulated worker interruption');}},interruptedIntegration.path,path.join(tempRealDataDir,'worktrees'),'unit-interrupted',[{id:'interrupted',lane:'lane-interrupted',task:'write then fail',allowed_paths:['src/pending-worker-change.txt']}],{},(...args)=>interruptedEvents.push(args)),/simulated worker interruption/);
+const interruptedLane=path.join(tempRealDataDir,'worktrees','wunit-interrupted-lane-interrupted');
+assert.equal(fs.readFileSync(path.join(interruptedLane,'src/pending-worker-change.txt'),'utf8'),'preserve this\n');
+assert.ok(interruptedEvents.some(([,message])=>String(message).includes('preserved')));
+removeWorktree(interruptedIntegration.path,{path:interruptedLane,branch:'neon/wunit-interrupted-lane-interrupted'});
+removeWorktree(tempIsolationRepo,interruptedIntegration);
+console.log('PASS 0k: interrupted lane cleanup preserves uncommitted worker output for recovery');
+const cachePruneRoot=path.join(tempRealDataDir,'cache-prune');fs.mkdirSync(cachePruneRoot,{recursive:true});
+const deadCache=path.join(cachePruneRoot,'neon-worker-cache-dead');fs.mkdirSync(deadCache);fs.writeFileSync(path.join(deadCache,'.owner.json'),JSON.stringify({pid:2147483647}));
+const liveCache=path.join(cachePruneRoot,'neon-worker-cache-live');fs.mkdirSync(liveCache);fs.writeFileSync(path.join(liveCache,'.owner.json'),JSON.stringify({pid:process.pid}));
+const oldTime=new Date(Date.now()-2*60*60*1000);fs.utimesSync(deadCache,oldTime,oldTime);fs.utimesSync(liveCache,oldTime,oldTime);
+assert.deepEqual(pruneDeadWorkerCacheRoots(cachePruneRoot),[deadCache]);assert.ok(fs.existsSync(liveCache));
+console.log('PASS 0l: dead worker cache roots are pruned without touching a live server cache');
+const pipelineRunner={pluginRoot:path.join(PORTABLE_PATHS.portableRoot,'plugins/codex-executor'),dataDir:path.join(tempRealDataDir,'pipeline-data'),jobsDir:path.join(tempRealDataDir,'pipeline-data','jobs'),jobs:new Map(),stateStore:new StateStore(path.join(tempRealDataDir,'pipeline-state')),
   normalizeAndValidateBatch({tasks}){return tasks.map(t=>({...t,readonly_paths:t.readonly_paths||[]}));},
   async runBatch({tasks}){const results=tasks.map(task=>{fs.writeFileSync(path.join(task.cwd,`src/${task.id}.txt`),`delivered ${task.id}\n`);return {id:task.id,lane:task.lane,report:{status:'completed',guard_audit:{passed:true,commands_count:1},observed_evidence:{files_changed:[{path:`src/${task.id}.txt`}]},structured_output:{learnings:[{kind:'BEST_PRACTICE',scope_paths:task.allowed_paths,symptom:'A change was needed',root_cause:'The feature was absent',rule:'Add the feature and keep its contract stable',evidence_cmd:'mock verification (exit 0)',confidence:'HIGH'}]}}};});return {status:'completed',summary:{total:tasks.length},results};},
-  async runTask(){return {status:'completed',guard_audit:{passed:true,commands_count:1},observed_evidence:{files_changed:[]},structured_output:{status:'COMPLETE',missing:[],summary:'All criteria passed.',evidence:[{criterion:'delivery',command_executed:'node verify.mjs',exit_code:0,evidence_excerpt:'passed',verdict:'PASS'}],learnings:[]}};}};
+  async runTask(){return {status:'completed',guard_audit:{passed:true,commands_count:1},observed_evidence:{files_changed:[],commands_executed:[{command:'node verify.mjs',exit_code:0,output_preview:'passed'}]},structured_output:{status:'COMPLETE',missing:[],summary:'All criteria passed.',evidence:[{criterion:'delivery',command_executed:'node verify.mjs',exit_code:0,evidence_excerpt:'passed',verdict:'PASS'}],learnings:[]}};}};
 fs.mkdirSync(pipelineRunner.jobsDir,{recursive:true});
-for(const wave of [1,2]){
-  const waveTasks=['a','b'].map(id=>({id:`wave${wave}-${id}`,lane:`w${wave}-${id}`,task:'Deliver one isolated feature',allowed_paths:[`src/wave${wave}-${id}.txt`]}));
-  const report=await runWavePipelineImpl(pipelineRunner,{cwd:tempIsolationRepo,tasks:waveTasks,tester:{lane:`qa-${wave}`},async:false},()=>{});
-  assert.equal(report.status,'completed',report.worker_ack?.err);
-  assert.equal(report.pipeline_summary.preflight.ok,true);
-  if(wave===2){assert.equal(report.pipeline_summary.scheduled_curation,true);assert.equal(report.pipeline_summary.doc_curation_required,true);}
+const priorPipelinePreflightEnv={CODEX_HOME:process.env.CODEX_HOME,CODEX_BIN:process.env.CODEX_BIN};
+const priorPipelinePortableHome=PORTABLE_PATHS.portableCodexHome;
+PORTABLE_PATHS.portableCodexHome=preflightCodexHome;process.env.CODEX_HOME=preflightCodexHome;process.env.CODEX_BIN=preflightFakeCodex;
+try {
+  for(const wave of [1,2]){
+    const waveTasks=['a','b'].map(id=>({id:`wave${wave}-${id}`,lane:`w${wave}-${id}`,task:'Deliver one isolated feature',allowed_paths:[`src/wave${wave}-${id}.txt`]}));
+    const report=await runWavePipelineImpl(pipelineRunner,{cwd:tempIsolationRepo,tasks:waveTasks,tester:{lane:`qa-${wave}`,acceptance_criteria:['delivery']},async:false},()=>{});
+    assert.equal(report.status,'completed',report.worker_ack?.err);
+    assert.equal(report.pipeline_summary.preflight.ok,true);
+    if(wave===2){assert.equal(report.pipeline_summary.scheduled_curation,true);assert.equal(report.pipeline_summary.doc_curation_required,true);}
+  }
+} finally {
+  PORTABLE_PATHS.portableCodexHome=priorPipelinePortableHome;
+  for(const [key,value] of Object.entries(priorPipelinePreflightEnv))if(value===undefined)delete process.env[key];else process.env[key]=value;
+  for(const profileDir of testProfileDirs)fs.rmSync(profileDir,{recursive:true,force:true});
 }
 assert.equal(pipelineRunner.stateStore.read().completed_waves,2);
 assert.equal(fs.readFileSync(path.join(tempIsolationRepo,'docs','ai','.inbox','learnings.jsonl'),'utf8').trim().split(/\r?\n/).length,4);
@@ -104,16 +257,22 @@ console.log('PASS 0g: two complete isolated waves collect learnings and trigger 
 const fakeCodex=path.join(tempRealDataDir,'fake-codex');
 fs.writeFileSync(fakeCodex,`#!/usr/bin/env node\nconst emit=(event)=>process.stdout.write(JSON.stringify(event)+'\\n');\nemit({type:'thread.started',thread_id:'mock-thread'});\nlet n=0;const timer=setInterval(()=>{n++;emit({type:'item.started',item:{type:'command_execution',command:'npm test'}});emit({type:'item.completed',item:{type:'command_execution',command:'npm test',exit_code:1,aggregated_output:'same failure'}});if(n===8)clearInterval(timer);},100);\n`);
 fs.chmodSync(fakeCodex,0o755);
-const priorCodexBin=process.env.CODEX_BIN;process.env.CODEX_BIN=fakeCodex;
+const priorRunnerEnv={CODEX_HOME:process.env.CODEX_HOME,CODEX_BIN:process.env.CODEX_BIN};
+const priorRunnerPortableHome=PORTABLE_PATHS.portableCodexHome;
+const runnerProfileKey=crypto.createHash('sha256').update([path.resolve(tempNonGitDir),'neon-worker','',''].join('\0')).digest('hex').slice(0,16);
+const runnerProfileDir=path.join(PORTABLE_PATHS.portableRoot,'.neon','codex-profiles','neon-worker',runnerProfileKey);
+PORTABLE_PATHS.portableCodexHome=preflightCodexHome;process.env.CODEX_HOME=preflightCodexHome;process.env.CODEX_BIN=fakeCodex;
 try {
-  const runner=new CodexRunner({pluginRoot:path.resolve('plugins/codex-executor'),dataDir:path.join(tempRealDataDir,'runner-data')});
-  const loopReport=await runner.runTask({cwd:tempNonGitDir,task:'exercise loop guard',lane:'loop-unit',fresh_session:true,session_mode:'fresh',use_silent_worker_prompt:false,enforce_structured_output:false,strict_guard:true,timeout_sec:15});
+  const runner=new CodexRunner({pluginRoot:path.join(PORTABLE_PATHS.portableRoot,'plugins/codex-executor'),dataDir:path.join(tempRealDataDir,'runner-data')});
+  const loopReport=await runner.runTask({cwd:tempNonGitDir,task:'exercise loop guard',lane:'loop-unit',allowed_paths:['src/**'],fresh_session:true,session_mode:'fresh',use_silent_worker_prompt:false,enforce_structured_output:false,strict_guard:true,timeout_sec:15});
   assert.equal(loopReport.status,'failed_loop_detected');
   assert.equal(loopReport.loop_result.status,'failed_loop_detected');
   assert.equal(loopReport.observed_evidence.commands_executed.length,3);
   assert.ok(loopReport.duration_ms<5000);
 } finally {
-  if(priorCodexBin===undefined)delete process.env.CODEX_BIN;else process.env.CODEX_BIN=priorCodexBin;
+  PORTABLE_PATHS.portableCodexHome=priorRunnerPortableHome;
+  for(const [key,value] of Object.entries(priorRunnerEnv))if(value===undefined)delete process.env[key];else process.env[key]=value;
+  fs.rmSync(runnerProfileDir,{recursive:true,force:true});
 }
 console.log('PASS 0d: modular CodexRunner kills a repeated mock worker after three identical actions');
 console.log('PASS 0a: Loop guard, output redaction, runtime config, FSM, ownership and docs gardener');

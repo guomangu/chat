@@ -11,6 +11,11 @@ Scénarios automatisés dans `plugins/codex-executor/server/test-mcp.mjs`:
 - FSM atomique, recovery après crash, leases TTL;
 - collecteur parallèle de learnings, lint doc et sélection ciblée.
 - pré-vol du framework (config, disque, Git, processus des ports et doc-gardener), superviseur `--watch`, attente sans job.
+- filtrage BrowserOS par origine, génération du profil/hooks limités, scans incomplets, sélection du moteur Docker/Podman et récupération des worktrees/caches après interruption.
+
+## Dernière campagne exécutée
+
+Le 10 décembre 2026, `node server/test-mcp.mjs --unit` a réussi depuis `plugins/codex-executor` : tests unitaires du runtime et protocole MCP hors ligne, y compris les nouveaux contrôles BrowserOS, conteneurs et reprise. Les scénarios Codex réels ont été ignorés par `--unit`; l’état de cet hôte indiquait `auth=false` et aucun endpoint BrowserOS configuré. Le smoke des trois rôles et des commandes du projet cible n’a donc pas été exécuté ici.
 
 ## Contrôles supplémentaires requis pour le mode autonome
 

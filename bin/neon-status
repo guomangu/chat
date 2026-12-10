@@ -25,7 +25,11 @@ const preflight = state.preflight_profile || {};
 const host = preflight.host || {};
 const project = preflight.project || {};
 const missingTools = (preflight.tools || []).filter((tool) => !tool.available).map((tool) => tool.name);
-const totalTokens = reports.reduce((sum, job) => sum + Number(job.usage?.total_tokens || 0), 0);
+const totalTokens = reports.reduce((sum, job) => {
+  if (Number.isFinite(Number(job.usage?.total_tokens))) return sum + Number(job.usage.total_tokens);
+  const metrics = job.cache_metrics || {};
+  return sum + Number(metrics.turn_input_tokens || 0) + Number(metrics.turn_output_tokens || 0) + Number(metrics.turn_reasoning_tokens || 0);
+}, 0);
 
 console.log(`FSM : ${state.state || 'IDLE'} (${state.session_status || 'aucune session'})`);
 console.log(`Session : ${elapsed === null ? `en attente du démarrage effectif / ${budget} min` : `${elapsed}/${budget} min (${Math.max(0, budget - elapsed)} min restantes)`}`);

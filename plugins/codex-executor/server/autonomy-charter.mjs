@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import path from 'node:path';
+import { normalizeLocalBrowserOrigin } from './browser-policy.mjs';
 
 export function readAutonomyCharter(projectDir) {
   const project = fs.realpathSync(projectDir);
@@ -27,9 +28,17 @@ export function readAutonomyCharter(projectDir) {
   const stopping = [...new Set(parsed.stopping_conditions.map((x) => x.trim()).filter(Boolean))];
   const rawEnvironment = parsed.environment === undefined ? {} : parsed.environment;
   if (!rawEnvironment || typeof rawEnvironment !== 'object' || Array.isArray(rawEnvironment)) throw new Error('Charter environment must be an object.');
-  const requiredTools = Array.isArray(rawEnvironment.required_tools) ? [...new Set(rawEnvironment.required_tools.map((x) => String(x).trim()))] : [];
+  if (rawEnvironment.required_tools !== undefined && (!Array.isArray(rawEnvironment.required_tools) || rawEnvironment.required_tools.some((x) => typeof x !== 'string'))) {
+    throw new Error('environment.required_tools must be an array of executable-name strings.');
+  }
+  const requiredTools = [...new Set((rawEnvironment.required_tools || []).map((x) => x.trim()))];
   const minParallelWorkers = rawEnvironment.min_parallel_workers === undefined ? 1 : Number(rawEnvironment.min_parallel_workers);
   const browserMode = rawEnvironment.browser === undefined ? 'auto' : rawEnvironment.browser;
+  let browserOrigin = null;
+  if (rawEnvironment.browser_origin !== undefined) {
+    browserOrigin = normalizeLocalBrowserOrigin(rawEnvironment.browser_origin);
+    if (!browserOrigin) throw new Error('environment.browser_origin must be an exact http(s) origin on localhost, 127.0.0.1, or [::1].');
+  }
   if (requiredTools.some((tool) => !/^[A-Za-z0-9._+-]{1,60}$/.test(tool)) || requiredTools.length > 40) throw new Error('environment.required_tools must contain executable names only.');
   if (!Number.isInteger(minParallelWorkers) || minParallelWorkers < 1 || minParallelWorkers > 4) throw new Error('environment.min_parallel_workers must be an integer from 1 to 4.');
   if (!['auto', 'required', 'disabled'].includes(browserMode)) throw new Error('environment.browser must be auto, required, or disabled.');
@@ -47,7 +56,7 @@ export function readAutonomyCharter(projectDir) {
     in_scope: inScope,
     out_of_scope: outOfScope,
     stopping_conditions: stopping,
-    environment: { required_tools: requiredTools, min_parallel_workers: minParallelWorkers, browser: browserMode },
+    environment: { required_tools: requiredTools, min_parallel_workers: minParallelWorkers, browser: browserMode, browser_origin: browserOrigin },
   };
   return { normalized, digest: crypto.createHash('sha256').update(JSON.stringify(normalized)).digest('hex') };
 }

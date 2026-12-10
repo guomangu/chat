@@ -190,9 +190,15 @@ export function workerEnvironment(opts) {
     if (!(systemKeys.has(key) || customKeys.has(key) || ordinaryRuntimeKey) || secretName.test(key)) continue;
     env[key] = value;
   }
+  delete env.NEON_BROWSER_ALLOWED_ORIGIN;
+  delete env.NEON_BROWSER_GUARD_STATE;
+  delete env.NEON_CONTAINER_BACKEND;
   if (opts.codexHome) env.CODEX_HOME = opts.codexHome;
+  if (opts.browserOrigin) env.NEON_BROWSER_ALLOWED_ORIGIN = String(opts.browserOrigin);
+  if (opts.containerBackend === 'docker' || opts.containerBackend === 'podman') env.NEON_CONTAINER_BACKEND = opts.containerBackend;
   if (opts.cacheDir) {
     env.TMPDIR = path.join(opts.cacheDir, 'tmp');
+    if (opts.browserOrigin) env.NEON_BROWSER_GUARD_STATE = path.join(opts.cacheDir, 'browser-origin.json');
     env.TEMP = env.TMPDIR;
     env.TMP = env.TMPDIR;
     env.npm_config_cache = path.join(opts.cacheDir, 'npm');

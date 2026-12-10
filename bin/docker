@@ -2,20 +2,42 @@
 set -e
 
 self="$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")"
+find_real_docker() {
+  old_ifs=$IFS
+  IFS=:
+  for directory in $PATH; do
+    [ -n "$directory" ] || continue
+    candidate="$directory/docker"
+    [ -x "$candidate" ] || continue
+    resolved="$(readlink -f "$candidate" 2>/dev/null || printf '%s' "$candidate")"
+    [ "$resolved" = "$self" ] && continue
+    printf '%s\n' "$candidate"
+    IFS=$old_ifs
+    return 0
+  done
+  IFS=$old_ifs
+  return 1
+}
+
+case "${NEON_CONTAINER_BACKEND:-}" in
+  docker)
+    candidate="$(find_real_docker)" || { echo "Preflight selected Docker, but the Docker CLI is no longer available." >&2; exit 127; }
+    exec "$candidate" "$@"
+    ;;
+  podman)
+    command -v podman >/dev/null 2>&1 || { echo "Preflight selected Podman, but the Podman CLI is no longer available." >&2; exit 127; }
+    exec podman "$@"
+    ;;
+  '') ;;
+  *) echo "Invalid NEON_CONTAINER_BACKEND selection." >&2; exit 127 ;;
+esac
+
 old_ifs=$IFS
-IFS=:
-for directory in $PATH; do
-  [ -n "$directory" ] || continue
-  candidate="$directory/docker"
-  [ -x "$candidate" ] || continue
-  resolved="$(readlink -f "$candidate" 2>/dev/null || printf '%s' "$candidate")"
-  [ "$resolved" = "$self" ] && continue
-  if [ "$1" = "compose" ] && ! "$candidate" compose version >/dev/null 2>&1; then
-    continue
-  fi
+candidate="$(find_real_docker || true)"
+if [ -n "$candidate" ] && { [ "$1" != "compose" ] || "$candidate" compose version >/dev/null 2>&1; }; then
   IFS=$old_ifs
   exec "$candidate" "$@"
-done
+fi
 IFS=$old_ifs
 
 if command -v podman >/dev/null 2>&1; then

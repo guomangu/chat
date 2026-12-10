@@ -14,8 +14,35 @@ import { archiveAndSummarize, terminateProcessGroup, redactSecrets } from './pro
 import { StateStore } from './state-store.mjs';
 import { captureProcessIdentity } from './process-identity.mjs';
 
+export function pruneDeadWorkerCacheRoots(tempRoot = os.tmpdir(), now = Date.now()) {
+  let names = [];
+  try { names = fs.readdirSync(tempRoot); } catch { return []; }
+  const removed = [];
+  for (const name of names) {
+    if (!name.startsWith('neon-worker-cache-')) continue;
+    const candidate = path.join(tempRoot, name);
+    let stat;
+    try { stat = fs.lstatSync(candidate); } catch { continue; }
+    if (!stat.isDirectory() || stat.isSymbolicLink()) continue;
+    let owner = null;
+    try { owner = JSON.parse(fs.readFileSync(path.join(candidate, '.owner.json'), 'utf8')); } catch {}
+    let alive = false;
+    if (Number.isInteger(Number(owner?.pid)) && Number(owner.pid) > 0) {
+      try { process.kill(Number(owner.pid), 0); alive = true; }
+      catch (error) { alive = error?.code === 'EPERM'; }
+    }
+    const age = Math.max(0, now - stat.mtimeMs);
+    if (alive || age < (owner ? 60 * 60 * 1000 : 7 * 24 * 60 * 60 * 1000)) continue;
+    try { fs.rmSync(candidate, { recursive: true, force: true }); removed.push(candidate); } catch {}
+  }
+  return removed;
+}
+
+pruneDeadWorkerCacheRoots();
 const WORKER_CACHE_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'neon-worker-cache-'));
 try { fs.chmodSync(WORKER_CACHE_ROOT, 0o700); } catch {}
+try { fs.writeFileSync(path.join(WORKER_CACHE_ROOT, '.owner.json'), JSON.stringify({ pid: process.pid, created_at: new Date().toISOString() }), { mode: 0o600 }); } catch {}
+process.once('exit', () => { try { fs.rmSync(WORKER_CACHE_ROOT, { recursive: true, force: true }); } catch {} });
 
 const { DANGEROUS_COMMAND_RULES, checkDangerousCommand, DEFAULT_APPROVAL_POLICY, DEFAULT_AUTO_ROTATE_TOKENS, DEFAULT_CHECK_INTERVAL_MINUTES, DEFAULT_CHECK_INTERVAL_SEC, DEFAULT_CONFIG, DEFAULT_CONTEXT_WINDOW, DEFAULT_DEV_HOURS, DEFAULT_DEV_MINUTES, DEFAULT_LANE_IDLE_MINUTES, DEFAULT_MAX_COMMANDS, DEFAULT_MAX_CONCURRENCY, DEFAULT_MAX_CONTROL_CYCLES, DEFAULT_MAX_PERSISTED_JOBS, DEFAULT_MODEL, DEFAULT_PROFILE, DEFAULT_REASONING_EFFORT, DEFAULT_SANDBOX, DEFAULT_WORKER_TIMEOUT_SEC, DISABLED_BLOAT_FEATURES, EFFORT_TO_PROFILE, ENABLED_LEAN_FEATURES, IGNORED_FS_DIRS, KNOWN_MODEL_SPECS, MAX_NO_PROGRESS_MS, PORTABLE_PATHS, PROFILE_TO_EFFORT, RUNTIME_CONFIG, VALID_APPROVAL_POLICIES, VALID_EFFORTS, VALID_SANDBOXES, loadPortableDotEnv, resolvePortablePaths } = C;
 const { captureFsSnapshot, captureGitState, comparePathStr, diffFsSnapshots, diffGitStates, execQuick, fileHashShort, globToRegex, isGitRepo, isTransientTempPath, killProcessTree, normalizeCwdKey, normalizeRelPath, pathMatchesAny, pathMatchesPattern, patternsOverlap, redactObject, round1, safeReadJson, sha256Short, toTomlPath, truncateText, workerEnvironment, worktreeFingerprint, writeJsonAtomic } = U;
@@ -50,6 +77,7 @@ export class RunnerProcess extends RunnerScopes {
       leanMode: opts.leanMode,
       serviceTier: opts.serviceTier,
       autonomousSession: opts.autonomousSession,
+      enableBrowserOS: opts.enableBrowserOS,
     });
 
     const promptText = this._wrapPrompt(opts.task, {
@@ -163,7 +191,10 @@ export class RunnerProcess extends RunnerScopes {
         codexHome: C.resolveCodexHomeForProfile(
           opts.sandbox === 'read-only' ? 'neon-readonly' : opts.sandbox === 'danger-full-access' ? ':danger-full-access' : 'neon-worker',
           opts.cwd,
-          { allowedMcpServers: opts.enableBrowserOS === true && opts.secretProfile === 'tester' ? ['browseros-neo'] : [] },
+          {
+            allowedMcpServers: opts.enableBrowserOS === true && opts.secretProfile === 'tester' ? ['browseros-neo'] : [],
+            browserOrigin: opts.enableBrowserOS === true && opts.secretProfile === 'tester' ? opts.browserOrigin : null,
+          },
         ),
       }),
       stdio: ['pipe', 'pipe', 'pipe'],

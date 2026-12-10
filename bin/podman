@@ -1,0 +1,18 @@
+#!/bin/sh
+set -e
+
+case "${NEON_CONTAINER_BACKEND:-}" in
+  podman)
+    command -v podman >/dev/null 2>&1 || { echo "Preflight selected Podman, but the Podman CLI is no longer available." >&2; exit 127; }
+    exec podman "$@"
+    ;;
+  docker)
+    echo "Preflight selected Docker; direct Podman commands are unavailable in this worker. Use the docker compatibility command or require Podman in the project charter." >&2
+    exit 127
+    ;;
+  '')
+    command -v podman >/dev/null 2>&1 || { echo "No Podman CLI is available on this host." >&2; exit 127; }
+    exec podman "$@"
+    ;;
+  *) echo "Invalid NEON_CONTAINER_BACKEND selection." >&2; exit 127 ;;
+esac

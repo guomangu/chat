@@ -44,12 +44,12 @@ function codexProfilePreflight(projectDir, projectProfile) {
   const profiles = [
     { role: 'orchestrator', name: 'neon-readonly', mcp: ['codex-worker'] },
     { role: 'worker', name: 'neon-worker', mcp: [] },
-    { role: 'tester', name: 'neon-worker', mcp: projectProfile.project.browser_required ? ['browseros-neo'] : [] },
+    { role: 'tester', name: 'neon-worker', mcp: projectProfile.project.browser_required ? ['browseros-neo'] : [], browserOrigin: projectProfile.project.browser_origin },
   ];
   const checked = [];
   for (const profile of profiles) {
     let profileHome;
-    try { profileHome = resolveCodexHomeForProfile(profile.name, projectDir, { allowedMcpServers: profile.mcp }); }
+    try { profileHome = resolveCodexHomeForProfile(profile.name, projectDir, { allowedMcpServers: profile.mcp, browserOrigin: profile.browserOrigin }); }
     catch (error) { throw new Error('Preflight: could not construct the ' + profile.role + ' Codex profile: ' + error.message); }
     if (!profileHome) throw new Error('Preflight: CODEX_HOME is missing for the ' + profile.role + ' profile.');
     const result = spawnSync(binary, ['--strict-config', '--version'], {
@@ -76,6 +76,12 @@ function codexProfilePreflight(projectDir, projectProfile) {
     if (auth.status !== 0) throw new Error('Preflight: Codex authentication is unavailable for the ' + profile.role + ' profile. Run neon-doctor --smoke after repairing the portable login.');
     checked.push({ role: profile.role, profile: profile.name, version: String(result.stdout || '').trim().slice(0, 100) });
   }
+  if (projectProfile.project.browser_required) {
+    const help = spawnSync(binary, ['exec', '--help'], { cwd: projectDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15_000, windowsHide: true, maxBuffer: 512 * 1024 });
+    if (help.status !== 0 || !`${help.stdout || ''}\n${help.stderr || ''}`.includes('--dangerously-bypass-hook-trust')) {
+      throw new Error('Preflight: this Codex CLI cannot load the generated BrowserOS origin guard without manual hook approval. Update Codex before enabling BrowserOS for autonomous testing.');
+    }
+  }
   return { codex_version: checked[0]?.version || null, profiles_checked: checked.map(({ role, profile }) => ({ role, profile })) };
 }
 
@@ -95,6 +101,11 @@ export function runFrameworkPreflight(projectDir, frameworkRoot) {
   catch (error) { throw new Error('Preflight: cannot inspect free disk space: ' + error.message); }
   const freeBytes = Number(space.bavail) * Number(space.bsize);
   if (freeBytes < 1024 ** 3) throw new Error('Preflight: less than 1 GiB free (' + Math.floor(freeBytes / 1024 ** 2) + ' MiB).');
+  let tempSpace;
+  try { tempSpace = fs.statfsSync(os.tmpdir()); }
+  catch (error) { throw new Error('Preflight: cannot inspect temporary-volume free disk space: ' + error.message); }
+  const tempFreeBytes = Number(tempSpace.bavail) * Number(tempSpace.bsize);
+  if (tempFreeBytes < 1024 ** 3) throw new Error('Preflight: the temporary volume has less than 1 GiB free (' + Math.floor(tempFreeBytes / 1024 ** 2) + ' MiB).');
   if (git(project, ['rev-parse', '--is-inside-work-tree']) !== 'true') throw new Error('Preflight: project is not inside a Git worktree.');
 
   const trackedFiles = git(project, ['ls-files', '-z']).split('\0').filter(Boolean);
@@ -129,6 +140,15 @@ export function runFrameworkPreflight(projectDir, frameworkRoot) {
 
   const charter = safeCharter(project);
   const profile = inspectProjectProfile(project, frameworkRoot, charter, config.CODEX_MAX_CONCURRENCY);
+  if (profile.project.scan_truncated) {
+    throw new Error('Preflight: project profile scan was truncated at its entry or depth limit; split generated/vendor content into an ignored directory or increase the scanner limit before starting autonomy.');
+  }
+  if (profile.project.browser_mode === 'disabled' && (profile.project.browser_intent || profile.project.browser_detected)) {
+    throw new Error('Preflight: environment.browser is disabled, but project manifests or charter checks require browser verification. Resolve the conflict before starting autonomy.');
+  }
+  if (profile.project.browser_required && !profile.project.browser_origin) {
+    throw new Error('Preflight: browser verification requires environment.browser_origin to name the exact local app origin (for example http://127.0.0.1:3000).');
+  }
   profile.project.minimum_parallel_workers = Math.max(
     profile.project.minimum_parallel_workers,
     Number(config.NEON_MIN_WORKERS_PER_WAVE) || 1,
@@ -158,10 +178,11 @@ export function runFrameworkPreflight(projectDir, frameworkRoot) {
   return {
     ok: true,
     free_bytes: freeBytes,
+    temp_free_bytes: tempFreeBytes,
     port_checks: portChecks,
     project_profile: profile,
     codex,
-    browser: { required: profile.project.browser_required, configured: configuredMcpServers(fs.readFileSync(path.join(PORTABLE_PATHS.portableCodexHome || process.env.CODEX_HOME, 'config.toml'), 'utf8')).includes('browseros-neo') },
+    browser: { required: profile.project.browser_required, origin: profile.project.browser_origin, configured: configuredMcpServers(fs.readFileSync(path.join(PORTABLE_PATHS.portableCodexHome || process.env.CODEX_HOME, 'config.toml'), 'utf8')).includes('browseros-neo') },
     doc_audit: docAudit,
     doc_curation_required: !docAudit.ok,
   };

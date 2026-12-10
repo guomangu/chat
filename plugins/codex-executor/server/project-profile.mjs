@@ -148,19 +148,20 @@ function discoverProjectFiles(projectDir, maxEntries = 30_000, maxDepth = 8) {
         if (depth < maxDepth && !IGNORED_PROJECT_DIRS.has(entry.name)) {
           directories.push(relative);
           walk(path.join(absoluteDir, entry.name), relative, depth + 1);
-        }
+        } else if (depth >= maxDepth && !IGNORED_PROJECT_DIRS.has(entry.name)) truncated = true;
       } else if (entry.isFile()) files.add(relative);
+      if (truncated) break;
     }
   };
   walk(projectDir, '.', 0);
   return { files, directories, truncated };
 }
 
-function inspectProjectRequirements(projectDir, charter) {
+export function inspectProjectRequirements(projectDir, charter, scanOptions = {}) {
   const requirements = new Map();
   const manifests = new Set();
   const checks = [];
-  const discovered = discoverProjectFiles(projectDir);
+  const discovered = discoverProjectFiles(projectDir, scanOptions.maxEntries, scanOptions.maxDepth);
   const files = discovered.files;
   const directories = discovered.directories;
   const requirementsByDirectory = new Map();
@@ -321,6 +322,9 @@ function inspectProjectRequirements(projectDir, charter) {
     compose_command_needed: composeCommandNeeded,
     browser_required: browserRequired,
     browser_mode: charter.environment?.browser || 'auto',
+    browser_origin: charter.environment?.browser_origin || null,
+    browser_intent: browserIntent,
+    browser_detected: browserDetected,
     minimum_parallel_workers: Number(charter.environment?.min_parallel_workers || 1),
     scan_truncated: discovered.truncated,
   };
@@ -332,22 +336,23 @@ function runVersionProbe(binary, args, timeout = 5000) {
   return result.status === 0;
 }
 
-function inspectContainerBackend(frameworkRoot, composeRequired) {
+export function inspectContainerBackend(frameworkRoot, composeRequired, preferPodman = false) {
   const frameworkBin = path.join(frameworkRoot, 'bin');
   const dockerShim = path.join(frameworkBin, 'docker');
   const pathCandidates = (process.env.PATH || '').split(path.delimiter).map((dir) => path.join(dir, 'docker'));
   const realDocker = pathCandidates.find((candidate) => {
     try { return fs.realpathSync(candidate) !== fs.realpathSync(dockerShim) && fs.statSync(candidate).isFile(); } catch { return false; }
   });
-  if (realDocker
-    && runVersionProbe(realDocker, composeRequired ? ['compose', 'version'] : ['--version'])
-    && (!composeRequired || runVersionProbe(realDocker, ['info', '--format', '{{.ServerVersion}}'], 8000))) return 'docker';
   const podman = findExecutable('podman', [frameworkBin]);
-  if (podman
-    && runVersionProbe(podman, composeRequired ? ['compose', 'version'] : ['--version'])
-    && (!composeRequired || runVersionProbe(podman, ['info', '--format', 'json'], 8000))) return 'podman';
-  const availableDocker = findExecutable('docker', [frameworkBin]);
-  if (!composeRequired && availableDocker && runVersionProbe(availableDocker, ['--version'])) return 'docker';
+  const dockerReady = (binary) => Boolean(binary
+    && runVersionProbe(binary, ['info', '--format', '{{.ServerVersion}}'], 8000)
+    && (!composeRequired || runVersionProbe(binary, ['compose', 'version'])));
+  const podmanReady = Boolean(podman
+    && runVersionProbe(podman, ['info', '--format', 'json'], 8000)
+    && (!composeRequired || runVersionProbe(podman, ['compose', 'version'])));
+  if (preferPodman) return podmanReady ? 'podman' : null;
+  if (realDocker && dockerReady(realDocker)) return 'docker';
+  if (podmanReady) return 'podman';
   return null;
 }
 
@@ -382,7 +387,7 @@ export function inspectProjectProfile(projectDir, frameworkRoot, charter, config
   }));
   let containerBackend = null;
   if (profile.container_needed) {
-    containerBackend = inspectContainerBackend(frameworkRoot, profile.compose_command_needed);
+    containerBackend = inspectContainerBackend(frameworkRoot, profile.compose_command_needed, profile.requirements.some((item) => item.name === 'podman'));
     if (containerBackend) {
       for (const item of toolChecks.filter((tool) => tool.name === 'docker' || tool.name === 'podman')) item.available = true;
       if (!toolChecks.some((tool) => tool.name === 'docker' || tool.name === 'podman')) {

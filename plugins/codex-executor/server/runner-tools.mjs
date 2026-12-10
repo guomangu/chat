@@ -37,11 +37,12 @@ export class RunnerTools extends RunnerRuntime {
     leanMode,
     serviceTier,
     autonomousSession,
+    enableBrowserOS,
   }) {
     const args = invokeMode === 'resume' ? ['exec', 'resume'] : ['exec'];
 
     // Keep ALL model/sandbox/feature/instruction flags 100% IDENTICAL between exec & exec resume
-    args.push(...buildCodexSessionArgs({ model, reasoningEffort, approvalPolicy: DEFAULT_APPROVAL_POLICY, autonomousSession, leanMode }));
+    args.push(...buildCodexSessionArgs({ model, reasoningEffort, approvalPolicy: DEFAULT_APPROVAL_POLICY, autonomousSession, leanMode, bypassHookTrust: enableBrowserOS }));
     const permissionProfile = sandbox === 'read-only'
       ? 'neon-readonly'
       : sandbox === 'danger-full-access' ? ':danger-full-access' : 'neon-worker';

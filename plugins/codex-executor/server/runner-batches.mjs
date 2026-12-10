@@ -317,6 +317,8 @@ export class RunnerBatches extends RunnerTools {
       autonomousSession,
       secretProfile: params.secret_profile || null,
       enableBrowserOS: params.enableBrowserOS === true,
+      browserOrigin: params.browser_origin || null,
+      containerBackend: params.container_backend || null,
       guardConfig: {
         strictGuard,
         allowDestructive,

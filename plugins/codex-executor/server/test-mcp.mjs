@@ -257,6 +257,7 @@ async function main() {
       name: 'codex_wave_pipeline',
       arguments: {
         cwd: tempWorkDir,
+        tester: { lane: 'qa-overlap', acceptance_criteria: ['all declared changes are present'] },
         tasks: [
           { id: 'w1', lane: 'w1', task: 'edit a', allowed_paths: ['src/'] },
           { id: 'w2', lane: 'w2', task: 'edit b', allowed_paths: ['src/a.js'] },
@@ -270,7 +271,7 @@ async function main() {
       name: 'codex_wave_pipeline',
       arguments: {
         cwd: tempWorkDir,
-        tester: { lane: 'w1' },
+        tester: { lane: 'w1', acceptance_criteria: ['all declared changes are present'] },
         tasks: [{ id: 'w1', lane: 'w1', task: 'edit a', allowed_paths: ['src/a.js'] }],
       },
     });
