@@ -193,7 +193,7 @@ export function runFrameworkPreflight(projectDir, frameworkRoot) {
     throw new Error('Preflight: project prerequisites are unavailable: ' + profile.missing_tools.map((item) => item.name + ' (' + item.reason + ')').join(', ') + '.');
   }
   if (profile.host.effective_max_concurrency < 1 || profile.project.minimum_parallel_workers > profile.host.effective_max_concurrency) {
-    throw new Error('Preflight: charter requires ' + profile.project.minimum_parallel_workers + ' concurrent workers, but this host supports at most ' + profile.host.effective_max_concurrency + ' with the configured CPU and memory limit.');
+    throw new Error('Preflight: charter requires ' + profile.project.minimum_parallel_workers + ' concurrent workers, but this host supports at most ' + profile.host.effective_max_concurrency + ' with the configured CPU limit.');
   }
   const codex = codexProfilePreflight(project, profile);
 

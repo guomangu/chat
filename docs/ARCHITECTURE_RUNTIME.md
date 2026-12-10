@@ -17,7 +17,7 @@ Les processus enfant enregistrent une identité Linux fondée sur le boot ID et 
 - `lane-isolation.mjs` : worktrees par lane, propriété des chemins, commits de voie et fusion d'intégration après QA.
 - `state-store.mjs` / `runtime-lock.mjs` : transitions FSM, heartbeat et mises à jour lecture-modification-écriture sous verrou interprocessus; l'état limite les jobs archivés et tourne les événements JSONL.
 - `doc-gardener.mjs` : inbox, lint et sélection ciblée de mémoire projet.
-- `preflight.mjs` / `project-profile.mjs` : routine partagée d'admission, scan strict des manifestes/outils, mesure d'espace projet/framework/tmp, capacité cgroup CPU/mémoire imbriquée, validation des profils Codex et endpoint BrowserOS, puis qualification obligatoire des commandes de charte par Bubblewrap dans une copie jetable sans réseau.
+- `preflight.mjs` / `project-profile.mjs` : routine partagée d'admission, scan strict des manifestes/outils, mesure d'espace projet/framework/tmp, capacité CPU selon les cgroups imbriqués (la mémoire est affichée à titre informatif), validation des profils Codex et endpoint BrowserOS, puis qualification obligatoire des commandes de charte par Bubblewrap dans une copie jetable sans réseau.
 - `codex-runner.mjs` : façade publique; `runner-config`, `runner-utils` et `runner-rollout` portent la configuration et les fonctions pures.
 - `runner-foundation`, `runner-runtime`, `runner-tools`, `runner-batches`, `runner-scopes`, `runner-process`, `runner-events` et `runner-jobs` : couches héritées, toutes limitées à 450 lignes.
 - `wave-pipeline.mjs` : worktrees, intégration, QA evidence-first, corrections bornées et déclenchement de curation.
