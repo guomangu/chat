@@ -136,8 +136,91 @@ write_managed_config() {
 model = "$CODEX_DEFAULT_MODEL"
 model_reasoning_effort = "$CODEX_DEFAULT_REASONING_EFFORT"
 approval_policy = "$CODEX_APPROVAL_POLICY"
-sandbox_mode = "$CODEX_SANDBOX_MODE"
 suppress_unstable_features_warning = true
+
+[features]
+network_proxy = true
+
+[permissions.neon-worker]
+description = "Neon worker: project workspace writes, sensitive files unreadable, command network disabled"
+extends = ":workspace"
+
+[permissions.neon-worker.filesystem]
+":root" = "deny"
+":minimal" = "read"
+glob_scan_max_depth = 8
+
+[permissions.neon-worker.filesystem.":workspace_roots"]
+"." = "write"
+"**/.env" = "deny"
+"**/.env.*" = "deny"
+"**/*.env" = "deny"
+"**/*.env.*" = "deny"
+"**/.secrets/**" = "deny"
+"**/credentials.json" = "deny"
+"**/secrets.json" = "deny"
+"**/*.pem" = "deny"
+"**/*.p12" = "deny"
+"**/*.pfx" = "deny"
+"**/*.key" = "deny"
+"**/.npmrc" = "deny"
+"**/.pypirc" = "deny"
+
+[permissions.neon-worker.network]
+enabled = true
+allow_local_binding = false
+
+[permissions.neon-worker.network.domains]
+"registry.npmjs.org" = "allow"
+"registry.yarnpkg.com" = "allow"
+"pypi.org" = "allow"
+"files.pythonhosted.org" = "allow"
+"index.crates.io" = "allow"
+"static.crates.io" = "allow"
+"crates.io" = "allow"
+"proxy.golang.org" = "allow"
+"sum.golang.org" = "allow"
+"repo.maven.apache.org" = "allow"
+"plugins.gradle.org" = "allow"
+"services.gradle.org" = "allow"
+"dl.google.com" = "allow"
+"api.nuget.org" = "allow"
+"globalcdn.nuget.org" = "allow"
+"rubygems.org" = "allow"
+"index.rubygems.org" = "allow"
+"github.com" = "allow"
+"codeload.github.com" = "allow"
+"objects.githubusercontent.com" = "allow"
+"localhost" = "allow"
+"127.0.0.1" = "allow"
+
+[permissions.neon-readonly]
+description = "Neon orchestrator: selected workspace reads, sensitive files unreadable, command network disabled"
+extends = ":read-only"
+
+[permissions.neon-readonly.filesystem]
+":root" = "deny"
+":minimal" = "read"
+glob_scan_max_depth = 8
+
+[permissions.neon-readonly.filesystem.":workspace_roots"]
+"." = "read"
+"**/.env" = "deny"
+"**/.env.*" = "deny"
+"**/*.env" = "deny"
+"**/*.env.*" = "deny"
+"**/.secrets/**" = "deny"
+"**/credentials.json" = "deny"
+"**/secrets.json" = "deny"
+"**/*.pem" = "deny"
+"**/*.p12" = "deny"
+"**/*.pfx" = "deny"
+"**/*.key" = "deny"
+"**/.npmrc" = "deny"
+"**/.pypirc" = "deny"
+
+[permissions.neon-readonly.network]
+enabled = false
 
 [mcp_servers.codex-worker]
 command = "node"
@@ -163,6 +246,10 @@ if [ ! -f "$CONFIG_TOML" ] || [ "$FORCE_SYNC_CONFIG" -eq 1 ] || grep -qE '^# (Po
 fi
 
 "$CODEX_BIN" --strict-config --version >/dev/null 2>&1 || die "config.toml invalide ($CONFIG_TOML)"
+CODEX_VERSION="$("$CODEX_BIN" --version 2>/dev/null | sed -nE 's/.*([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' | head -n1)"
+if [ -z "$CODEX_VERSION" ] || [ "$(printf '%s\n' "0.138.0" "$CODEX_VERSION" | sort -V | head -n1)" != "0.138.0" ]; then
+  die "Codex CLI $CODEX_VERSION ne prend pas en charge les profils de permissions requis (minimum 0.138.0). Mettre Codex à jour avec ./install.sh --update-codex."
+fi
 
 # 6. Synchronisation automatique de la session ChatGPT OAuth déjà connectée (~/.codex -> codex-home/)
 PORTABLE_AUTH_OK=0
@@ -218,7 +305,7 @@ if [ "$LINK_PATH_BINS" -eq 1 ]; then
       warn "Ignoré $_dest (fichier non-lien existant)"
     fi
   done
-  log "Commandes CLI liées dans $HOME/.local/bin/ (neon-doctor, neon-project-init, neon-github-harvester, neon-loop-checkpoint, neon-wait-jobs, neon-prod-verify, neon-handoff, neon-codex)"
+  log "Commandes CLI liées dans $HOME/.local/bin/ (neon-doctor, neon-project-init, neon-github-harvester, neon-loop-checkpoint, neon-wait-jobs, neon-supervisor, neon-daemon, neon-prod-verify, neon-handoff, neon-codex)"
   case ":$PATH:" in
     *":$HOME/.local/bin:"*) ;;
     *) warn "$HOME/.local/bin n'est pas dans PATH ; ajoutez-le ou utilisez 'source $PORTABLE_ROOT/env.sh'" ;;

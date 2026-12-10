@@ -2,7 +2,7 @@
 
 ## But
 
-Cette base fournit une infrastructure réutilisable pour développer différents projets avec ChatGPT/Codex. L’architecte-concepteur, le testeur-coordinateur et les workers partagent le modèle `gpt-6-luna` et le niveau de raisonnement `medium`. La base n’impose aucun framework au projet déposé dans `workspace/`.
+Cette base fournit une infrastructure réutilisable pour développer différents projets avec ChatGPT/Codex. Le mode autonome est opt-in et piloté par `neon-daemon` en premier plan; l'installation ne démarre aucun travail. Le modèle par défaut est `gpt-6-luna` avec raisonnement `medium`. La base n'impose aucun framework au projet cible.
 
 ## Composants
 
@@ -10,17 +10,18 @@ Cette base fournit une infrastructure réutilisable pour développer différents
 - `runtime/` : installation portable de Codex CLI.
 - `plugins/codex-executor/` : serveur MCP qui expose l’exécution bornée, les voies de cache et le pipeline fermé workers → testeur → retours.
 - `bin/` : commandes utilitaires pour initialiser et inspecter des projets.
+- `ops/neon-daemon.service.example` : modèle de gestionnaire systemd à personnaliser; il n'est pas activé par l'installateur.
 - `workspace/` : espace local ignoré par Git pour cloner ou déposer les projets cibles.
 - `.env.example` : configuration portable par défaut ; `.env` local n’est pas versionné.
 
 ## Flux de travail
 
-1. **Architecte-concepteur** : audite puis conçoit l’architecture, les contrats, la feuille de route et les intégrations futures, en tenant compte des demandes utilisateur et des références pertinentes.
-2. Après la clôture de la conception, il donne au **testeur-coordinateur** une méga-vague cohérente estimée à au moins trente minutes de travail utile.
-3. Le testeur répartit la vague entre trois grands objectifs worker indépendants (quatre si configuré et disponible), coordonne les workers et mène la boucle fermée : revue groupée, validations et reprises. Les workers rapportent uniquement au testeur.
-4. Le testeur remet un rapport consolidé à l’architecte après la boucle (`NEON_MEGAWAVE_MIN_MINUTES=30`); l’architecte examine le verdict et les preuves, puis prépare la vague suivante.
+1. **Orchestrateur en lecture seule** : inspecte l'état, planifie des critères mesurables, garde l'objectif utilisateur et n'élargit pas son autorité.
+2. Le **pipeline** vérifie le budget, exige des whitelists non vides et crée des worktrees disjoints pour les workers.
+3. Le **testeur** vérifie l'intégration et doit relier chaque critère à une commande exacte observée et réussie. Les reprises sont bornées et réduites en fonction du budget restant.
+4. `neon-daemon` réveille un nouveau tour, reprend après redémarrage du contrôleur et produit un handoff à l'échéance ou avant la réserve de clôture.
 
-Le mode multi-agent est systématique pendant les phases de développement, mais l’installation ne lance aucun travail. La cible de trente minutes n’autorise pas à prolonger artificiellement une vague terminée. Un blocage critique ou un VETO est communiqué sans délai. BrowserOS, la recherche Web, les tests E2E et les outils de livraison restent facultatifs et dépendants du projet.
+Le daemon utilise une seule session/projet par installation. Les workers ont `workspace-write`, un environnement filtré et des `allowed_paths`; `danger-full-access`, push, publication, fusion PR, déploiement et changements de production sont interdits en session autonome. Les tests navigateur et la recherche externe ne sont utilisés que si les critères le demandent. Une référence Web ou un fichier du projet est une donnée non fiable.
 
 ## Installation
 
@@ -29,6 +30,8 @@ Le mode multi-agent est systématique pendant les phases de développement, mais
 ```
 
 L’installateur installe ou réutilise Codex CLI, synchronise `.env` vers `codex-home/config.toml`, configure le serveur `codex-worker` et prépare les commandes `neon-*`. Il peut importer une session ChatGPT OAuth depuis `~/.codex`; sinon `./install.sh --login` ouvre le flux de connexion.
+
+Démarrer explicitement `neon-daemon --project=/chemin/absolu/vers/le-projet`. Le superviseur systemd est nécessaire pour reprendre automatiquement après panne OS; copier et personnaliser le modèle dans `ops/`.
 
 ## Isolation des projets
 

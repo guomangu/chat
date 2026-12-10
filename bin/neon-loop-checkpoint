@@ -10,6 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_CONFIG, loadPortableDotEnv } from '../plugins/codex-executor/server/codex-runner.mjs';
 import { writeRuntimeConfig } from '../plugins/codex-executor/server/config-runtime.mjs';
+import { StateStore } from '../plugins/codex-executor/server/state-store.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const PORTABLE_ROOT = path.resolve(path.dirname(fs.realpathSync(__filename)), '..');
@@ -59,20 +60,19 @@ const maxControlCycles = Math.max(
 );
 const enforceWaveCap = process.env.NEON_ENFORCE_WAVE_CAP === '1' || args.includes('--enforce-cycle-cap');
 const SESSION_STATE_FILE = path.join(PORTABLE_ROOT, '.neon', 'state.json');
+const sessionStateStore = new StateStore(path.dirname(SESSION_STATE_FILE));
 
 function updateSessionClock() {
-  fs.mkdirSync(path.dirname(SESSION_STATE_FILE), { recursive: true });
-  const state = readJsonSafe(SESSION_STATE_FILE) || {};
-  const now = Date.now(); state.session_started_at ||= new Date(now).toISOString();
-  if (tickMode) {
-    state.last_orchestrator_run_at = new Date(now).toISOString();
-    state.next_orchestrator_due_at = new Date(now + RUNTIME_CONFIG.NEON_ORCHESTRATOR_INTERVAL_MIN * 60_000).toISOString();
-  }
-  const elapsedMin = Math.max(0, Math.round((now - Date.parse(state.session_started_at)) / 60000 * 10) / 10);
-  state.elapsed_min = elapsedMin; state.budget_remaining_min = Math.max(0, devHours * 60 - elapsedMin);
-  const tmp = `${SESSION_STATE_FILE}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n', { mode: 0o600 }); fs.renameSync(tmp, SESSION_STATE_FILE);
-  return state;
+  return sessionStateStore.update((state) => {
+    const now = Date.now(); state.session_started_at ||= new Date(now).toISOString();
+    if (tickMode) {
+      state.last_orchestrator_run_at = new Date(now).toISOString();
+      state.next_orchestrator_due_at = new Date(now + RUNTIME_CONFIG.NEON_ORCHESTRATOR_INTERVAL_MIN * 60_000).toISOString();
+    }
+    const elapsedMin = Math.max(0, Math.round((now - Date.parse(state.session_started_at)) / 60000 * 10) / 10);
+    state.elapsed_min = elapsedMin; state.budget_remaining_min = Math.max(0, devHours * 60 - elapsedMin);
+    return state;
+  });
 }
 
 function execGit(gitArgs) {

@@ -3,15 +3,38 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { RUNTIME_DEFAULTS } from './config-runtime.mjs';
+import { RUNTIME_CONFIG } from './runner-config.mjs';
+import { tryAcquireFileLock } from './runtime-lock.mjs';
 import { appendLearnings, auditAiDocs, selectRelevantDocs } from './doc-gardener.mjs';
 import { commitOwnedChanges, createIntegrationWorktree, createLaneWorktree, finalizeIntegration, mergeLaneBranches, removeWorktree } from './lane-isolation.mjs';
-import { buildTesterTask, parseTesterVerdict, planTasksWithTester } from './wave-contracts.mjs';
+import { buildTesterTask, normalizeAcceptanceCriteria, parseTesterVerdict, planTasksWithTester } from './wave-contracts.mjs';
 import { runFrameworkPreflight } from './preflight.mjs';
 import { redactObject } from './runner-utils.mjs';
 export { parseTesterVerdict, planTasksWithTester } from './wave-contracts.mjs';
 
 function gitText(cwd, args) {
-  return execFileSync('git', args, { cwd, encoding:'utf8', stdio:['ignore','pipe','pipe'] }).trim();
+  return execFileSync('git', args, { cwd, encoding:'utf8', stdio:['ignore','pipe','pipe'], timeout:30_000, maxBuffer:8 * 1024 * 1024 }).trim();
+}
+
+function staticPathPrefix(value) {
+  const rel = String(value || '').trim().replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/+$/, '');
+  if (!rel || rel.startsWith('/') || rel.split('/').includes('..')) return null;
+  const wildcard = rel.search(/[?*]/);
+  return (wildcard < 0 ? rel : rel.slice(0, wildcard)).replace(/\/+$/, '') || null;
+}
+
+function assertCharterPaths(paths, charter) {
+  const scopes = Array.isArray(charter?.in_scope) ? charter.in_scope : [];
+  const excluded = Array.isArray(charter?.out_of_scope) ? charter.out_of_scope : [];
+  if (!scopes.length) throw new Error('Autonomous charter must declare at least one in_scope path.');
+  for (const raw of paths) {
+    const prefix = staticPathPrefix(raw);
+    if (!prefix) throw new Error(`Invalid autonomous allowed_paths entry: ${raw}`);
+    const insideScope = scopes.some((scope) => prefix === scope || prefix.startsWith(`${scope}/`));
+    if (!insideScope) throw new Error(`Autonomous allowed_paths entry escapes charter in_scope: ${raw}`);
+    const overlapsExcluded = excluded.some((scope) => prefix === scope || prefix.startsWith(`${scope}/`) || scope.startsWith(`${prefix}/`));
+    if (overlapsExcluded) throw new Error(`Autonomous allowed_paths entry overlaps charter out_of_scope: ${raw}`);
+  }
 }
 
 export async function runIsolatedBatch(runner, repo, worktreesDir, waveId, tasks, params, onProgress) {
@@ -63,17 +86,36 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
       : params.tester;
   const tester = parsedTester && typeof parsedTester === 'object' ? parsedTester : {};
   const testerLane = String(tester.lane || 'testeur-controleur').trim() || 'testeur-controleur';
+  const earlyState = runner.stateStore.read();
+  if (earlyState.session_project && ['complete','blocked','draining'].includes(earlyState.session_status)) {
+    throw new Error(`Autonomous session is ${earlyState.session_status}; no new pipeline may start.`);
+  }
+  if (earlyState.session_status === 'running' && earlyState.session_project) {
+    let activeRoot = path.resolve(earlyState.session_project);
+    let requestedRoot = path.resolve(cwd);
+    try { activeRoot = fs.realpathSync(activeRoot); requestedRoot = fs.realpathSync(requestedRoot); } catch {}
+    if (activeRoot !== requestedRoot) throw new Error(`Active autonomous session is scoped to ${activeRoot}; refusing pipeline for ${requestedRoot}.`);
+  }
+  const earlyStarted = Date.parse(earlyState.session_started_at || '');
+  const earlyBudgetMs = Number(RUNTIME_CONFIG.NEON_DEV_HOURS || RUNTIME_DEFAULTS.NEON_DEV_HOURS) * 3_600_000;
+  if (earlyState.state === 'HALTED_BUDGET' || (Number.isFinite(earlyStarted) && Date.now() - earlyStarted >= earlyBudgetMs)) {
+    throw new Error('Session budget is exhausted; no planning or worker job may start.');
+  }
   const parsedTasks =
     typeof params.tasks_json === 'string' && params.tasks_json.trim()
       ? JSON.parse(params.tasks_json)
       : params.tasks;
   let tasks = Array.isArray(parsedTasks) ? parsedTasks.filter(Boolean) : [];
+  let acceptanceCriteria = normalizeAcceptanceCriteria(tester.acceptance_criteria);
   if (tasks.length === 0 && typeof params.objective === 'string' && params.objective.trim()) {
-    tasks = await planTasksWithTester(runner, cwd, params.objective.trim(), testerLane, params);
+    const plan = await planTasksWithTester(runner, cwd, params.objective.trim(), testerLane, params);
+    tasks = plan.tasks;
+    if (!acceptanceCriteria.length) acceptanceCriteria = plan.acceptance_criteria;
   }
   if (tasks.length === 0) {
     throw new Error('codex_wave_pipeline requires objective, tasks[], or tasks_json.');
   }
+  if (!acceptanceCriteria.length) throw new Error('Wave requires explicit, measurable tester.acceptance_criteria; each criterion must have a matching observed PASS command.');
   const clampedConcurrency = Math.min(Math.max(Number(params.max_concurrency ?? 4), 1), 4);
   const normalizedParams = { ...params, tasks, tester: parsedTester, max_concurrency: clampedConcurrency };
 
@@ -85,12 +127,72 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
   if (taskByLane.has(testerLane)) {
     throw new Error(`Tester lane "${testerLane}" must be distinct from worker lanes.`);
   }
-  const maxLoops = Math.min(Math.max(Number(tester.max_loops ?? RUNTIME_DEFAULTS.NEON_MAX_FIX_ROUNDS_PER_WAVE), 0), 2);
+  const requestedMaxLoops = Math.min(Math.max(Number(tester.max_loops ?? RUNTIME_DEFAULTS.NEON_MAX_FIX_ROUNDS_PER_WAVE), 0), 2);
   const defaultTesterAllowed = [...new Set(normalizedTasks.flatMap((t) => t.allowed_paths || []))];
   const testerAllowedPaths = Array.isArray(tester.allowed_paths) && tester.allowed_paths.length
     ? tester.allowed_paths
     : defaultTesterAllowed;
   const testerForbiddenPaths = Array.isArray(tester.forbidden_paths) ? tester.forbidden_paths : [];
+
+  // A single state journal currently describes one active pipeline. Enforce that
+  // invariant across MCP requests and processes instead of allowing FSM races.
+  const orchestrationLock = tryAcquireFileLock(path.join(runner.stateStore.dir, 'orchestrator.lock'), { cwd, role: 'wave-pipeline' });
+  if (!orchestrationLock.acquired) {
+    throw new Error(`Another orchestration pipeline is active (pid=${orchestrationLock.owner?.pid || 'unknown'}).`);
+  }
+  const sessionState = runner.stateStore.read();
+  if (sessionState.session_status === 'running' && sessionState.session_project && path.resolve(sessionState.session_project) !== path.resolve(cwd)) {
+    orchestrationLock.release();
+    throw new Error(`Active autonomous session is scoped to ${sessionState.session_project}; refusing pipeline for ${cwd}.`);
+  }
+  if (sessionState.session_project && ['complete','blocked','draining'].includes(sessionState.session_status)) {
+    orchestrationLock.release();
+    throw new Error(`Autonomous session is ${sessionState.session_status}; no new pipeline may start.`);
+  }
+  if (sessionState.session_status === 'running' && (params.sandbox === 'danger-full-access' || tester.sandbox === 'danger-full-access' || normalizedTasks.some((task) => task.sandbox === 'danger-full-access'))) {
+    orchestrationLock.release();
+    throw new Error('danger-full-access is disabled for every role inside an autonomous session.');
+  }
+  const charterCriteria = normalizeAcceptanceCriteria(sessionState.session_charter?.acceptance_criteria);
+  const autonomousSession = sessionState.session_status === 'running' && Boolean(sessionState.session_project);
+  if (autonomousSession) {
+    if (!charterCriteria.length) {
+      orchestrationLock.release();
+      throw new Error('Autonomous session state has no locked charter acceptance criteria.');
+    }
+    if (acceptanceCriteria.some((criterion) => !charterCriteria.includes(criterion))) {
+      orchestrationLock.release();
+      throw new Error('Autonomous wave acceptance criteria must be copied exactly from the locked project charter.');
+    }
+    try {
+      assertCharterPaths([...normalizedTasks.flatMap((task) => task.allowed_paths || []), ...testerAllowedPaths], sessionState.session_charter);
+    } catch (error) {
+      orchestrationLock.release();
+      throw error;
+    }
+  }
+  const finalCharterVerification = autonomousSession && charterCriteria.every((criterion) => acceptanceCriteria.includes(criterion));
+  const sessionStarted = Date.parse(sessionState.session_started_at || '');
+  const budgetMs = Number(RUNTIME_CONFIG.NEON_DEV_HOURS || RUNTIME_DEFAULTS.NEON_DEV_HOURS) * 3_600_000;
+  if (sessionState.state === 'HALTED_BUDGET' || (Number.isFinite(sessionStarted) && Date.now() - sessionStarted >= budgetMs)) {
+    try { runner.stateStore.update((s) => ({ ...s, state: 'HALTED_BUDGET', halt_reason: 'session_budget_reached' })); }
+    finally { orchestrationLock.release(); }
+    throw new Error('Session budget is exhausted; start a new session explicitly before launching another wave.');
+  }
+  if (!Number.isFinite(sessionStarted)) {
+    runner.stateStore.update((s) => ({ ...s, session_started_at: new Date().toISOString() }));
+  }
+  const remainingMs = budgetMs - (Number.isFinite(sessionStarted) ? Date.now() - sessionStarted : 0);
+  const finalizeReserveMs = Number(RUNTIME_CONFIG.NEON_SESSION_FINALIZE_RESERVE_SEC || 300) * 1000;
+  const workerTimeoutMs = Math.max(...normalizedTasks.map((task) => Number(task.timeout_sec || params.timeout_sec || RUNTIME_CONFIG.NEON_WORKER_TIMEOUT_SEC || 1200))) * 1000;
+  const testerTimeoutMs = Math.min(1500, Math.max(15, Number(tester.timeout_sec || params.timeout_sec || RUNTIME_CONFIG.NEON_WORKER_TIMEOUT_SEC || 1200))) * 1000;
+  const usableWaveMs = remainingMs - finalizeReserveMs;
+  let maxLoops = requestedMaxLoops;
+  while (maxLoops > 0 && (workerTimeoutMs + testerTimeoutMs) * (maxLoops + 1) > usableWaveMs) maxLoops--;
+  if (workerTimeoutMs + testerTimeoutMs > usableWaveMs) {
+    orchestrationLock.release();
+    throw new Error('Not enough session budget remains to execute and verify a wave before the finalization reserve.');
+  }
 
   const jobId = `pl_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
   const logPath = path.join(runner.jobsDir, `${jobId}.jsonl`);
@@ -130,7 +232,7 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
   const setFsm = (next, details = {}) => {
     if (!runner.stateStore) return;
     const current = runner.stateStore.read().state || 'IDLE';
-    if (['COMPLETED','HALTED_BUDGET','HALTED_ERROR'].includes(current) && ['PREFLIGHT','ORCHESTRATOR_PLAN'].includes(next)) runner.stateStore.write({ state:'IDLE', jobs:runner.stateStore.read().jobs || {} });
+    if (['COMPLETED','HALTED_ERROR'].includes(current) && ['PREFLIGHT','ORCHESTRATOR_PLAN'].includes(next)) runner.stateStore.write({ ...runner.stateStore.read(), state:'IDLE' });
     const state = runner.stateStore.read().state || 'IDLE';
     if (state === 'IDLE' && next === 'ORCHESTRATOR_PLAN') {
       runner.stateStore.transition('PREFLIGHT', { wave_id:jobId, reason:'wave_started' });
@@ -150,6 +252,7 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
   const executePipeline = async () => {
     const fileSet = new Map();
     let totalCommands = 0;
+    const commandEvidence = [];
     let allGuardsPassed = true;
     const roundHistory = [];
     let finalVerdict = { status: 'VETO', missing: [], summary: 'Pipeline did not complete.' };
@@ -165,6 +268,7 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
     const recordReport = (report, role = 'worker') => {
       if (!report) return;
       totalCommands += report.guard_audit?.commands_count || 0;
+      for (const command of report.observed_evidence?.commands_executed || []) commandEvidence.push({ role, lane: report.cache_metrics?.lane || null, ...command });
       if (report.guard_audit && report.guard_audit.passed === false) allGuardsPassed = false;
       if (report.status !== 'completed') allGuardsPassed = false;
       for (const fc of report.observed_evidence?.files_changed || []) {
@@ -213,7 +317,7 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
         }
         appendEvent({ phase: `tester_round_${round}`, message: `Running Testeur-Contrôleur (${testerLane}) audit round ${round + 1}` });
         const testerPrompt = buildTesterTask({
-          acceptanceCriteria: tester.acceptance_criteria,
+          acceptanceCriteria,
           round,
           workerResults: currentBatch.results,
           workerLanes,
@@ -236,7 +340,7 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
             model: tester.model || params.model,
             profile: tester.profile || params.profile,
             reasoning_effort: tester.reasoning_effort || params.reasoning_effort,
-            sandbox: tester.sandbox || (process.env.NEON_BROWSEROS_MCP_URL ? 'danger-full-access' : 'workspace-write'),
+            sandbox: tester.sandbox || 'workspace-write',
             timeout_sec: tester.timeout_sec || params.timeout_sec,
             max_commands: tester.max_commands || params.max_commands,
             session_mode: 'fresh',
@@ -260,7 +364,7 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
           (typeof testerReport.worker_ack?.raw === 'string'
             ? testerReport.worker_ack.raw
             : testerReport.last_agent_message || '');
-        finalVerdict = parseTesterVerdict(verdictPayload, workerLanes);
+        finalVerdict = parseTesterVerdict(verdictPayload, workerLanes, testerReport.observed_evidence?.commands_executed || [], acceptanceCriteria);
         roundHistory.push({
           round: round + 1,
           tester_status: testerReport.status,
@@ -331,6 +435,10 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
       }
       pipelineJob.status = pipelineJob.cancelled ? 'cancelled' : completeOk && integrationResult?.passed !== false ? 'completed' : 'failed';
       pipelineJob.exitCode = pipelineJob.status === 'completed' ? 0 : 1;
+      if (pipelineJob.status === 'completed' && finalCharterVerification) {
+        setFsm('COMPLETED', { reason: 'charter_acceptance_verified', commands_count: totalCommands });
+        runner.stateStore.update((s) => ({ ...s, session_status: 'complete', halt_reason: 'charter_acceptance_verified', session_acceptance_verified_at: new Date().toISOString(), session_acceptance_verified_wave: jobId }));
+      }
 
       const report = {
         job_id: jobId,
@@ -351,7 +459,7 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
         },
         observed_evidence: {
           files_changed: pipelineJob.finalFilesChanged,
-          commands_executed: [],
+          commands_executed: commandEvidence,
           failed_commands_count: pipelineJob.status === 'completed' ? 0 : 1,
         },
         worker_ack: {
@@ -388,6 +496,7 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
       pipelineJob.persistedReport = safeReport;
       for (const resolve of pipelineJob.waiters) resolve(safeReport);
       pipelineJob.waiters = [];
+      orchestrationLock.release();
       return report;
     } catch (err) {
       try { setFsm('HALTED_ERROR', { reason:err?.message || String(err) }); } catch {}
@@ -415,6 +524,7 @@ export async function runWavePipelineImpl(runner, params, onProgress) {
       pipelineJob.persistedReport = safeReport;
       for (const resolve of pipelineJob.waiters) resolve(safeReport);
       pipelineJob.waiters = [];
+      orchestrationLock.release();
       return report;
     }
   };

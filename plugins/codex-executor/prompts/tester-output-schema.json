@@ -6,7 +6,7 @@
     "status": {
       "type": "string",
       "enum": ["COMPLETE", "INCOMPLETE", "VETO"],
-      "description": "COMPLETE when all features are built, self-healed, and green; INCOMPLETE when worker lanes still lack required features; VETO on major architectural defects."
+      "description": "COMPLETE only when every declared acceptance criterion has an exact PASS command that the runtime observed with exit code zero; INCOMPLETE when declared worker deliverables remain; VETO on invalid or unverified evidence."
     },
     "missing": {
       "type": "array",
@@ -27,7 +27,7 @@
     },
     "evidence": {
       "type":"array",
-      "description":"For every acceptance criterion marked PASS, include direct command evidence. COMPLETE requires at least one passing evidence record.",
+      "description":"Include exactly matching criterion text and exact command evidence for every declared acceptance criterion. COMPLETE requires the exact command, code zero and evidence excerpt to match runtime-observed output.",
       "items": {"type":"object","additionalProperties":false,"required":["criterion","command_executed","exit_code","evidence_excerpt","verdict"],"properties":{
         "criterion":{"type":"string"},"command_executed":{"type":"string"},"exit_code":{"type":"integer"},
         "evidence_excerpt":{"type":"string"},"verdict":{"type":"string","enum":["PASS","FAIL","BLOCKED_ENV"]}

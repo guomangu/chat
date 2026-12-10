@@ -244,7 +244,7 @@ export const TOOLS = [
   {
     name: 'codex_wave_pipeline',
     description:
-      'Execute an isolated git-worktree wave with ownership checks and controlled integration, then run evidence-first Tester QA with at most two fix rounds. Returns a checkpoint/tick signal when the wave ends; the host resumes the orchestrator.',
+      'Execute one project-scoped isolated git-worktree wave with ownership checks and controlled integration. Requires measurable acceptance criteria; COMPLETE is accepted only when every criterion maps to an exact command and successful exit code observed by the runtime. Enforces the session budget and single-pipeline lock.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -314,8 +314,10 @@ export const TOOLS = [
           properties: {
             lane: { type: 'string', default: 'testeur-controleur' },
             acceptance_criteria: {
-              type: 'string',
-              description: 'Locked cross-layer contracts, endpoints, UI views, tests, and limits to audit.',
+              type: 'array',
+              minItems: 1,
+              items: { type: 'string', minLength: 8 },
+              description: 'Required measurable criteria. The tester must cite each exact criterion and a successful command that the runtime observed.',
             },
             max_loops: {
               type: 'integer',

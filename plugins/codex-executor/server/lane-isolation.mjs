@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
-function git(cwd, args) { return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore','pipe','pipe'] }).trim(); }
+function git(cwd, args) { return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore','pipe','pipe'], timeout: 30_000, maxBuffer: 8 * 1024 * 1024 }).trim(); }
 export function changedPaths(cwd) {
   const changed=git(cwd, ['diff','--name-only','HEAD']).split(/\r?\n/).filter(Boolean);
   const untracked=git(cwd,['ls-files','--others','--exclude-standard']).split(/\r?\n/).filter(Boolean);

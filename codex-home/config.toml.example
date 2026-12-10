@@ -2,5 +2,88 @@
 model = "gpt-6-luna"
 model_reasoning_effort = "medium"
 approval_policy = "never"
-sandbox_mode = "workspace-write"
 suppress_unstable_features_warning = true
+
+[features]
+network_proxy = true
+
+[permissions.neon-worker]
+description = "Neon worker: workspace writes, denied secret reads, no command network"
+extends = ":workspace"
+
+[permissions.neon-worker.filesystem]
+":root" = "deny"
+":minimal" = "read"
+glob_scan_max_depth = 8
+
+[permissions.neon-worker.filesystem.":workspace_roots"]
+"." = "write"
+"**/.env" = "deny"
+"**/.env.*" = "deny"
+"**/*.env" = "deny"
+"**/*.env.*" = "deny"
+"**/.secrets/**" = "deny"
+"**/credentials.json" = "deny"
+"**/secrets.json" = "deny"
+"**/*.pem" = "deny"
+"**/*.p12" = "deny"
+"**/*.pfx" = "deny"
+"**/*.key" = "deny"
+"**/.npmrc" = "deny"
+"**/.pypirc" = "deny"
+
+[permissions.neon-worker.network]
+enabled = true
+allow_local_binding = false
+
+[permissions.neon-worker.network.domains]
+"registry.npmjs.org" = "allow"
+"registry.yarnpkg.com" = "allow"
+"pypi.org" = "allow"
+"files.pythonhosted.org" = "allow"
+"index.crates.io" = "allow"
+"static.crates.io" = "allow"
+"crates.io" = "allow"
+"proxy.golang.org" = "allow"
+"sum.golang.org" = "allow"
+"repo.maven.apache.org" = "allow"
+"plugins.gradle.org" = "allow"
+"services.gradle.org" = "allow"
+"dl.google.com" = "allow"
+"api.nuget.org" = "allow"
+"globalcdn.nuget.org" = "allow"
+"rubygems.org" = "allow"
+"index.rubygems.org" = "allow"
+"github.com" = "allow"
+"codeload.github.com" = "allow"
+"objects.githubusercontent.com" = "allow"
+"localhost" = "allow"
+"127.0.0.1" = "allow"
+
+[permissions.neon-readonly]
+description = "Neon orchestrator: workspace reads, denied secret reads, no command network"
+extends = ":read-only"
+
+[permissions.neon-readonly.filesystem]
+":root" = "deny"
+":minimal" = "read"
+glob_scan_max_depth = 8
+
+[permissions.neon-readonly.filesystem.":workspace_roots"]
+"." = "read"
+"**/.env" = "deny"
+"**/.env.*" = "deny"
+"**/*.env" = "deny"
+"**/*.env.*" = "deny"
+"**/.secrets/**" = "deny"
+"**/credentials.json" = "deny"
+"**/secrets.json" = "deny"
+"**/*.pem" = "deny"
+"**/*.p12" = "deny"
+"**/*.pfx" = "deny"
+"**/*.key" = "deny"
+"**/.npmrc" = "deny"
+"**/.pypirc" = "deny"
+
+[permissions.neon-readonly.network]
+enabled = false

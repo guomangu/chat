@@ -46,7 +46,25 @@ export class RunnerTools extends RunnerRuntime {
     args.push('-c', 'suppress_unstable_features_warning=true');
     args.push('-c', 'notify=[]');
     args.push('-c', `approval_policy="${DEFAULT_APPROVAL_POLICY}"`);
-    args.push('-c', `sandbox_mode="${sandbox}"`);
+    const permissionProfile = sandbox === 'read-only'
+      ? 'neon-readonly'
+      : sandbox === 'danger-full-access' ? ':danger-full-access' : 'neon-worker';
+    if (permissionProfile !== ':danger-full-access') {
+      const codexHome = process.env.CODEX_HOME || '';
+      const configPath = codexHome ? path.join(codexHome, 'config.toml') : '';
+      let configText = '';
+      try { configText = fs.readFileSync(configPath, 'utf8'); } catch {}
+      if (!configText || /^\s*sandbox_mode\s*=/m.test(configText) || /^\s*\[sandbox_workspace_write(?:\.|\])/m.test(configText)) {
+        throw new Error('Codex permission profile configuration is missing or overridden by legacy sandbox settings. Run ./install.sh --sync-config.');
+      }
+      if (!new RegExp(`^\\s*\\[permissions\\.${permissionProfile}\\]`, 'm').test(configText)) {
+        throw new Error(`Codex permission profile ${permissionProfile} is missing from ${configPath}. Run ./install.sh --sync-config.`);
+      }
+      if (permissionProfile === 'neon-worker' && (!/^\s*network_proxy\s*=\s*true\s*$/m.test(configText) || /^\s*network_proxy\s*=\s*false\s*$/m.test(configText))) {
+        throw new Error('Neon worker network policy requires the Codex network proxy. Run ./install.sh --sync-config.');
+      }
+    }
+    args.push('-c', `default_permissions="${permissionProfile}"`);
 
     if (serviceTier) {
       args.push('-c', `service_tier="${serviceTier}"`);

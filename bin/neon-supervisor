@@ -6,9 +6,12 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parseEnv, writeRuntimeConfig } from '../plugins/codex-executor/server/config-runtime.mjs';
 import { redactSecrets } from '../plugins/codex-executor/server/process-exec.mjs';
+import { StateStore } from '../plugins/codex-executor/server/state-store.mjs';
 
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const stateFile=path.join(root,'.neon','state.json');
+const stateStore=new StateStore(path.dirname(stateFile));
+const daemonLockFile=path.join(path.dirname(stateFile),'daemon.lock');
 const config=writeRuntimeConfig(root,process.env);
 const secretEnv=parseEnv(fs.existsSync(path.join(root,'.env'))?fs.readFileSync(path.join(root,'.env'),'utf8'):'');
 const args=process.argv.slice(2);
@@ -24,15 +27,22 @@ function readState(){try{return JSON.parse(fs.readFileSync(stateFile,'utf8'));}c
 function sanitize(value){
   if(typeof value==='string')return redactSecrets(value,secretEnv);
   if(Array.isArray(value))return value.map(sanitize);
-  if(value&&typeof value==='object')return Object.fromEntries(Object.entries(value).map(([key,item])=>[key,/(?:password|secret|email|(?:^|_)token$|api_key|(?:^|_)key$)/i.test(key)?'[REDACTED]':sanitize(item)]));
+  if(value&&typeof value==='object')return Object.fromEntries(Object.entries(value).map(([key,item])=>[key,/(?:password|secret|private|credential|database_url|db_url|dsn|cookie|authorization|auth_token|bearer|jwt|email|token|api_key|(?:^|_)key(?:_|$))/i.test(key)?'[REDACTED]':sanitize(item)]));
   return value;
 }
 function writeState(state){
-  fs.mkdirSync(path.dirname(stateFile),{recursive:true});
-  const tmp=`${stateFile}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp,JSON.stringify(sanitize(state),null,2)+'\n',{mode:0o600});fs.renameSync(tmp,stateFile);
+  return stateStore.update((current)=>({...current,...sanitize(state),jobs:current.jobs||state.jobs||{}}));
+}
+function autonomousControllerActive(){
+  try{
+    const owner=JSON.parse(fs.readFileSync(daemonLockFile,'utf8'));
+    try{process.kill(Number(owner.pid),0);return true;}catch(error){if(error?.code==='EPERM')return true;}
+    fs.unlinkSync(daemonLockFile);
+  }catch{}
+  return false;
 }
 function inspect(){
+  if(autonomousControllerActive())return {code:0,payload:{status:'autonomous_controller_active',session_state_file:stateFile,mode:watch?'watch':'once'}};
   const now=Date.now();const state=readState();const stateNeedsInit=!state.session_started_at||!state.last_orchestrator_run_at||!state.next_orchestrator_due_at;const previousNext=state.next_orchestrator_due_at;
   state.session_started_at ||= new Date(now).toISOString();
   state.last_orchestrator_run_at ||= new Date(now).toISOString();
@@ -51,7 +61,7 @@ function inspect(){
     state.next_orchestrator_due_at=new Date(now+config.NEON_ORCHESTRATOR_INTERVAL_MIN*60000).toISOString();
     if(reason==='session_budget_reached'){
       state.state='HALTED_BUDGET';
-      const out=spawnSync(path.join(root,'bin','neon-handoff'),[process.cwd(),'--reason','session_budget_reached','--json'],{cwd:root,encoding:'utf8'});
+      const out=spawnSync(path.join(root,'bin','neon-handoff'),[process.cwd(),'--reason','session_budget_reached','--json'],{cwd:root,encoding:'utf8',timeout:20_000,maxBuffer:2*1024*1024});
       state.final_handoff_status=out.status===0?'created':'failed';state.final_handoff_output=out.stdout?.trim()||null;
     }
     const latest=readState();state.jobs=latest.jobs||state.jobs||{};writeState(state);

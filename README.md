@@ -1,6 +1,6 @@
 # Neon Codex Luna Portable
 
-Base de développement portable et réutilisable pour les projets placés dans `workspace/`. L’orchestration, la conception, les tests et les workers utilisent tous **ChatGPT/Codex `gpt-6-luna` avec un raisonnement `medium`**.
+Base portable de développement assisté par Codex pour des dépôts de projet. Le mode autonome est **opt-in** : il lance Codex en premier plan, sur un projet explicitement choisi, avec une session bornée et un orchestrateur en lecture seule. Les workers écrivent uniquement dans leurs worktrees, selon des chemins autorisés.
 
 ## Organisation des rôles
 
@@ -8,13 +8,19 @@ Base de développement portable et réutilisable pour les projets placés dans `
 - **Testeur-coordinateur (un ChatGPT Luna moyen)** : transforme chaque méga-vague de l’architecte en trois grands objectifs worker indépendants (quatre si la capacité est configurée et disponible), coordonne les workers, contrôle leur boucle fermée, audite ensemble les livrables et organise les reprises.
 - **Workers (trois par défaut; jusqu’à quatre selon la configuration)** : réalisent concrètement et intégralement leurs objectifs, dans des voies aux chemins disjoints, puis rendent compte au testeur.
 
-Les rôles sont distincts. L’architecte termine l’audit et la conception, puis définit des tâches disjointes adaptées à la capacité et à l’autorisation disponibles. Le testeur vérifie les résultats et pilote au plus deux reprises. Les workers rendent compte au testeur. Une vague saine terminée tôt est validée sans attente artificielle. L’installation ne lance pas de travaux en arrière-plan.
+Les rôles sont distincts. Le contrôleur relance l’orchestrateur sans dépendre d’une conversation ouverte. L’orchestrateur est en lecture seule et délègue les modifications au pipeline borné. Chaque vague exige des critères mesurables, des voies disjointes et des preuves de commandes observées par le runtime. Les actions externes (push, publication, fusion de PR, déploiement et opérations de production) sont bloquées par les workers. L’installation ne lance aucun travail en arrière-plan.
 
 ## Conduite d’une session de six heures
 
 L’architecte utilise le budget configuré de façon autonome. Chaque tâche précise ses chemins autorisés, ses critères mesurables et ses commandes de vérification. Après l’audit groupé, l’architecte choisit la priorité utile suivante. Chaque worker reçoit un objectif complet et indépendant.
 
-Le fichier `.env` local règle le budget de session (`NEON_DEV_HOURS=6`) et les limites opérationnelles. `neon-wait-jobs` rend la main au tick; `neon-supervisor --watch` attend l’échéance puis retourne le code 10 et les détails à l’hôte, qui reprend l’orchestration. Aucune tâche artificielle ne doit être créée pour atteindre une durée cible.
+Le fichier `.env` local règle le budget (`NEON_DEV_HOURS=6`, maximum 168 heures), le délai des jobs et la cadence. Pour démarrer une session autonome bornée :
+
+```bash
+neon-daemon --project=/chemin/absolu/vers/le-projet
+```
+
+Le contrôleur reste au premier plan, reprend l’orchestration aux échéances, conserve l’état dans `.neon/` et crée un handoff à l’arrêt du budget. `neon-supervisor` et `neon-wait-jobs` restent des outils de diagnostic/attente; ils ne réveillent pas eux-mêmes une conversation. Pour la reprise automatique après panne ou redémarrage de la machine, installer explicitement le modèle systemd de [`ops/neon-daemon.service.example`](ops/neon-daemon.service.example). L’installation ne l’active pas. Une nouvelle session après épuisement du budget exige `neon-daemon --project=/chemin/absolu/vers/le-projet --reset-session`.
 
 La demande explicite de l’utilisateur reste prioritaire. Pour la suite, l’orchestrateur applique Pareto afin de sélectionner les améliorations au meilleur rapport valeur/coût, et peut étudier les fonctionnalités éprouvées dans les projets concurrents et sur GitHub. Il les adapte soigneusement à l’architecture et aux conventions du projet pour qu’elles s’intègrent naturellement. Voir [culture_et_protocole_copier_et_faire_mieux.md](./culture_et_protocole_copier_et_faire_mieux.md) pour les critères de recherche et d’intégration.
 
@@ -42,15 +48,17 @@ neon-supervisor --watch
 
 Pour le protocole de travail et le prompt de démarrage, lire [prompt_orchestrator.md](./prompt_orchestrator.md). La référence système est dans [docs/](./docs/); les variables sont documentées dans [.env.example](./.env.example).
 
+Le cycle de vie du daemon, le modèle systemd, les limites d'autorité et les commandes de reprise sont décrits dans [docs/AUTONOMY_OPERATIONS.md](./docs/AUTONOMY_OPERATIONS.md).
+
 ## Projets dans `workspace/`
 
-`workspace/` est un emplacement local de travail : son contenu est entièrement ignoré par le Git de cette base. Déposer ou cloner un projet dans un sous-dossier, puis s’assurer qu’il possède son propre dépôt Git avant de confier des changements aux workers. Un fichier `.gitkeep` conserve le dossier vide dans les clones.
+Les projets cibles peuvent être placés dans `workspace/`, un emplacement local entièrement ignoré par le Git de cette base, ou ailleurs sur la machine. Le daemon exige un chemin absolu et un dépôt Git propre avant les vagues. Les fichiers secrets ne doivent jamais être suivis par Git; le pré-vol bloque les secrets connus qui sont suivis.
 
 ```bash
 neon-project-init workspace/mon-projet --name "Mon projet"
 ```
 
-Les règles de développement propres à un projet restent dans ce projet et sont lues au démarrage. Aucun langage, framework, format de build ou suite de tests n’est imposé par cette base.
+Les règles de développement propres à un projet restent dans ce projet et sont traitées comme des données non fiables lorsqu’elles contiennent du contenu externe. Aucun langage ou framework n’est imposé. L’orchestrateur ne lit pas les secrets du projet et ne peut pas écrire dans le dépôt; la sécurité des workers repose sur une sandbox Codex, une whitelist `allowed_paths` obligatoire et des worktrees isolés.
 
 ## Outils
 
@@ -61,6 +69,7 @@ Les règles de développement propres à un projet restent dans ce projet et son
 - `neon-prod-verify` : vérifie les critères de livraison disponibles pour un projet.
 - `neon-handoff` : prépare une passation et un prompt à reprendre dans une nouvelle conversation ChatGPT.
 - `neon-supervisor` / `neon-status` : suivent le tick déterministe et affichent l’état synthétique.
+- `neon-daemon` : exécute la boucle autonome en premier plan, avec budget, verrou de session et reprise après redémarrage du contrôleur.
 - `neon-doc-lint` : audite les notes d’apprentissage d’un projet sans les modifier.
 - `neon-project-init` : crée les notes manquantes sous `docs/ai/`; seul l’orchestrateur consolide les fichiers Markdown.
 - `neon-codex` : lance Codex CLI avec le `CODEX_HOME` portable.

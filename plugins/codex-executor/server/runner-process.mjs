@@ -54,6 +54,12 @@ export class RunnerProcess extends RunnerScopes {
       forbiddenPaths: opts.guardConfig.forbiddenPaths,
       readonlyPaths: opts.guardConfig.readonlyPaths,
     });
+    const parentPipeline = opts.parentJobId ? this.jobs.get(String(opts.parentJobId)) : null;
+    const cacheRoot = path.join(os.tmpdir(), 'neon-worker-cache', String(typeof process.getuid === 'function' ? process.getuid() : 'user'));
+    const cacheKey = crypto.createHash('sha256').update(path.resolve(parentPipeline?.cwd || opts.cwd)).digest('hex').slice(0, 16);
+    const cacheDir = path.join(cacheRoot, cacheKey);
+    fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    try { fs.chmodSync(cacheRoot, 0o700); fs.chmodSync(cacheDir, 0o700); } catch {}
 
     const job = {
       id: jobId,
@@ -139,13 +145,14 @@ export class RunnerProcess extends RunnerScopes {
 
     const child = spawn(binary, args, {
       cwd: opts.cwd,
-      env: workerEnvironment(opts),
+      env: workerEnvironment({ ...opts, cacheDir }),
       stdio: ['pipe', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
       windowsHide: true,
     });
     job.child = child;
     this.jobs.set(jobId, job);
+    this.stateStore.heartbeat(jobId,{status:'running',pid:child.pid,process_group:process.platform==='win32'?null:child.pid});
 
     child.stdin.on('error', () => {});
     child.stdin.end(promptText, 'utf8');
@@ -205,7 +212,7 @@ export class RunnerProcess extends RunnerScopes {
       if (job.status === 'running') {
         job.status = status;
       }
-      this.stateStore.heartbeat(jobId,{status:job.status,finished_at:new Date().toISOString(),last_git_diff_at:job.lastGitDiffAt});
+      this.stateStore.heartbeat(jobId,{status:job.status,finished_at:new Date().toISOString(),last_git_diff_at:job.lastGitDiffAt,pid:null,process_group:null});
 
       job.afterGit = captureGitState(opts.cwd);
       job.afterFs = job.afterGit ? null : captureFsSnapshot(opts.cwd);

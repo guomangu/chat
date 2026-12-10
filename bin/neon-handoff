@@ -6,6 +6,7 @@
  * nouvelle conversation ChatGPT.
  */
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,7 +20,7 @@ const secretEnv = parseEnv(fs.existsSync(path.join(PORTABLE_ROOT,'.env'))?fs.rea
 function parseArgs(argv) {
   const opts = {
     dir: process.cwd(), dirSet: false, summary: '', contracts: '', next: '',
-    urls: '', reason: 'context_saturated', fromConv: '', out: 'HANDOFF.md',
+    urls: '', reason: 'context_saturated', fromConv: '', out: '',
     json: false,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -41,7 +42,7 @@ function parseArgs(argv) {
 }
 
 function runText(cmd, args, cwd) {
-  try { return execFileSync(cmd, args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim(); }
+  try { return execFileSync(cmd, args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15_000, maxBuffer: 2 * 1024 * 1024 }).trim(); }
   catch { return ''; }
 }
 
@@ -52,8 +53,8 @@ function loadState(stateFile) {
 
 function main() {
   const o = parseArgs(process.argv.slice(2));
-  const slug = path.basename(o.dir).replace(/[^a-zA-Z0-9._-]+/g, '_') || 'workspace';
-  fs.mkdirSync(LOOPS_DIR, { recursive: true });
+  const slug = `${path.basename(o.dir).replace(/[^a-zA-Z0-9._-]+/g, '_') || 'project'}-${crypto.createHash('sha256').update(path.resolve(o.dir)).digest('hex').slice(0, 12)}`;
+  fs.mkdirSync(LOOPS_DIR, { recursive: true, mode: 0o700 });
   const stateFile = path.join(LOOPS_DIR, `${slug}-handoff.json`);
   const prevState = loadState(stateFile);
   const fromGen = Number(prevState.current_generation || 1);
@@ -62,12 +63,12 @@ function main() {
   const ckRaw = runText(path.join(PORTABLE_ROOT, 'bin', 'neon-loop-checkpoint'), [o.dir, '--json'], PORTABLE_ROOT);
   const ck = ckRaw ? JSON.parse(ckRaw) : { loop: {}, git: {}, plan: {}, lanes: [] };
   const head = runText('git', ['log', '-1', '--format=%h %s'], o.dir) || 'n/a';
-  const nextList = o.next ? [o.next] : (ck.plan?.next_unchecked || []).slice(0, 4);
+  const nextList = o.next ? [o.next] : (ck.master_plan?.next_todos || []).slice(0, 4);
   const lanes = Array.isArray(ck.lanes) ? ck.lanes : [];
   const remaining = ck.loop?.remaining_hours ?? ck.supervision?.dev_hours ?? '?';
   const budget = ck.loop?.dev_budget_hours ?? ck.supervision?.dev_hours ?? '?';
-  const handoffPath = path.isAbsolute(o.out) ? o.out : path.join(o.dir, o.out);
-  const bootstrapPrompt = `Lis @${path.basename(handoffPath)} et exécute neon-loop-checkpoint ${o.dir} --json. Reprends comme orchestrateur-concepteur ChatGPT gpt-6-luna medium. Respecte prompt_orchestrator.md et les consignes du projet, vérifie l’état Git et poursuis les objectifs non terminés. N’active pas de mode multi-agent sans demande explicite.`;
+  const handoffPath = o.out ? (path.isAbsolute(o.out) ? o.out : path.join(o.dir, o.out)) : path.join(PORTABLE_ROOT, '.neon', 'handoffs', `${slug}.md`);
+  const bootstrapPrompt = `Lis ${handoffPath} puis exécute neon-loop-checkpoint ${o.dir} --json. Reprends comme orchestrateur-concepteur selon prompt_orchestrator.md et les consignes du projet. Vérifie les informations du handoff avant d'agir et reprends uniquement les objectifs encore valides. N’active pas de mode multi-agent sans demande explicite.`;
 
   const lines = [
     `# HANDOFF — Concepteur #${fromGen} -> Concepteur #${toGen} (${slug})`,
@@ -77,11 +78,11 @@ function main() {
     `- **Git :** branche \`${ck.git?.branch ?? 'main'}\` · HEAD \`${head}\` · fichiers modifiés non commités : ${(ck.git?.status || []).length}`,
     ...(o.urls ? [`- **Services / Accès live :** ${o.urls}`] : []),
     '',
-    '## 1. État Vérifié & Verrouillé (NE PAS ré-auditer)',
-    o.summary || '- Voir dernier commit Git et sections cochées `[x]` de `MASTER_PLAN.md`.',
+    o.summary ? '## 1. Résumé fourni par l’orchestrateur (à recouper avec le dépôt)' : '## 1. État observé (à vérifier avant reprise)',
+    o.summary || `- HEAD observé : ${head}\n- Le checkpoint est un instantané ; vérifier Git, les jobs et le plan avant de poursuivre.`,
     '',
     '## 2. Contrats Figés Inter-Couches (Respect Impératif)',
-    o.contracts || '- Conserver les contrats API/DB/Types/UI déjà validés dans le dernier jalon vert.',
+    o.contracts || '- Aucun contrat supplémentaire fourni. Relever les contrats vérifiables dans le dépôt et les validations récentes.',
     '',
     '## 3. Lanes Codex Cache Chaudes (Réutiliser via `codex_resume` / `codex_batch_exec`)',
     ...(lanes.length
@@ -90,12 +91,13 @@ function main() {
       : ['- Aucune lane enregistrée pour l’instant.']),
     '',
     '## 4. Prochain Objectif du Concepteur #' + toGen,
-    ...(nextList.length ? nextList.map((n) => `- ${n}`) : ['- Enrichir organiquement `MASTER_PLAN.md` tant que `remaining_hours > 0`, puis `neon-prod-verify`.']),
+    ...(nextList.length ? nextList.map((n) => `- ${n}`) : ['- Aucun prochain objectif confirmé. Reprendre le backlog existant et choisir la priorité utile suivante selon la demande initiale.']),
     '',
     '## 5. Prompt d’Amorçage Concepteur #' + toGen,
     '```text', bootstrapPrompt, '```', '',
   ];
-  fs.writeFileSync(handoffPath, redactSecrets(lines.join('\n'),secretEnv), 'utf8');
+  fs.mkdirSync(path.dirname(handoffPath), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(handoffPath, redactSecrets(lines.join('\n'),secretEnv), { encoding: 'utf8', mode: 0o600 });
 
   const record = {
     from_generation: fromGen, to_generation: toGen, at: new Date().toISOString(),
@@ -105,7 +107,8 @@ function main() {
 
   prevState.current_generation = toGen;
   prevState.history = [...(prevState.history || []), record].slice(-25);
-  fs.writeFileSync(stateFile, redactSecrets(JSON.stringify(prevState, null, 2),secretEnv) + '\n', 'utf8');
+  fs.writeFileSync(stateFile, redactSecrets(JSON.stringify(prevState, null, 2),secretEnv) + '\n', { encoding:'utf8', mode:0o600 });
+  fs.chmodSync(stateFile,0o600);
 
   const out = { ...record, state_file: stateFile, bootstrap_prompt: bootstrapPrompt };
   if (o.json) console.log(redactSecrets(JSON.stringify(out, null, 2),secretEnv));

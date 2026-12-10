@@ -221,6 +221,9 @@ export function checkDangerousCommand(command) {
   }
   return null;
 }
+export function isNonBypassableCommand(ruleName) {
+  return DANGEROUS_COMMAND_RULES.some((rule) => rule.name === ruleName && rule.non_bypassable === true);
+}
 export const ENABLED_LEAN_FEATURES = [
   'skip_host_skill_discovery',
   'omit_skill_descriptions',
@@ -241,9 +244,10 @@ export const IGNORED_FS_DIRS = new Set([
 
 // Real-time command circuit-breaker patterns (blocked unless allow_destructive=true)
 export const DANGEROUS_COMMAND_RULES = [
+  { name: 'git_push_force', re: /\bgit\s+push\b[^\n]*(?:--force(?:-with-lease)?|\s-f\b)/i, non_bypassable: true },
+  { name: 'git_push_external', re: /\bgit\s+push\b/i, non_bypassable: true },
   { name: 'git_reset_hard', re: /\bgit\s+reset\s+--hard\b/i },
   { name: 'git_clean_force', re: /\bgit\s+clean\b[^\n]*-[a-z]*f/i },
-  { name: 'git_push_force', re: /\bgit\s+push\b[^\n]*(?:--force(?:-with-lease)?|\s-f\b)/i },
   { name: 'git_wipe_worktree', re: /\bgit\s+(?:checkout\s+--\s*\.|restore\s+(?:--staged\s+)?\.)(?:\s|$)/i },
   { name: 'git_branch_force_delete', re: /\bgit\s+branch\s+-D\b/ },
   { name: 'rm_rf_dangerous_root', re: /(?:^|[;&|]\s*)(?:sudo\s+)?rm\s+(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|-r\s+-f|-f\s+-r)\s+(?:\/|~|\$HOME|\.\.(?:\/|\s|$)|['"]?\.['"]?(?:\s|$))/i },
@@ -251,7 +255,8 @@ export const DANGEROUS_COMMAND_RULES = [
   { name: 'win_rd_root', re: /(?:^|[;&|]\s*)(?:rd|rmdir)\s+\/s\s+\/q\s+['"]?(?:\.|\\|\.\.|[A-Za-z]:\\)['"]?(?:\s|$)/i },
   { name: 'sensitive_dotfile_mutation', re: /(?:Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|\brm\s|\bdel\s|\bmv\s|\bcp\s|\btee\s|\bsed\s+-i|>\s*)[^\n]*(?:\.codex|\.ssh|\.aws)[\\/]/i },
   { name: 'remote_pipe_exec', re: /\b(?:curl|wget|iwr|Invoke-WebRequest|Invoke-RestMethod)\b[^\n]*\|\s*(?:sh|bash|pwsh|powershell|iex|Invoke-Expression)\b/i },
-  { name: 'package_publish', re: /\b(?:npm|pnpm|yarn)\s+publish\b/i },
+  { name: 'package_publish', re: /\b(?:npm|pnpm|yarn)\s+publish\b/i, non_bypassable: true },
+  { name: 'external_publish_or_deploy', re: /\bcargo\s+publish\b|\bdocker\s+push\b|\bgh\s+(?:pr\s+(?:create|merge|close)|release\s+create|issue\s+(?:create|comment))\b|\b(?:kubectl\s+(?:apply|delete|scale|rollout\s+restart)|helm\s+(?:upgrade|uninstall)|terraform\s+(?:apply|destroy)|vercel\s+deploy|netlify\s+deploy|fly\s+deploy|wrangler\s+deploy|supabase\s+db\s+push|prisma\s+migrate\s+deploy)\b|\baws\s+(?:s3\s+(?:cp|sync|rm)|cloudformation\s+deploy|lambda\s+update-function-code)\b|\bgcloud\s+(?:run\s+deploy|app\s+deploy)\b/i, non_bypassable: true },
   { name: 'windows_registry_edit', re: /\breg\s+(?:add|delete)\b/i },
   { name: 'linux_disk_format', re: /(?:^|[;&|]\s*)(?:sudo\s+)?(?:mkfs(?:\.[a-z0-9]+)?\b|dd\b[^\n]*\bof=\/dev\/(?:sd|nvme|vd|hd|loop|mmcblk)\w*)/i },
   { name: 'chmod_root_dangerous', re: /(?:^|[;&|]\s*)(?:sudo\s+)?chmod\s+-[a-z]*R[a-z]*\s+(?:0?777|a\+rwx)\s+(?:\/|~|\$HOME)(?:\s|$)/i },

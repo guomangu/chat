@@ -181,12 +181,33 @@ export function execQuick(cmd, args, opts = {}) {
 }
 
 export function workerEnvironment(opts) {
-  const env = { ...process.env };
-  for (const key of Object.keys(env)) {
-    if (/^(?:GITHUB_TOKEN|NEON_TESTER_ADMIN_)/i.test(key) || /(?:PASSWORD|SECRET|PRIVATE_KEY|API_KEY|ACCESS_TOKEN|(?:^|_)KEY)$/i.test(key)) delete env[key];
+  const systemKeys = new Set(['PATH','HOME','USER','LOGNAME','SHELL','TMPDIR','TMP','TEMP','LANG','LC_ALL','TERM','SYSTEMROOT','WINDIR','COMSPEC','PATHEXT','CI','NO_COLOR','FORCE_COLOR']);
+  const customKeys = new Set(String(process.env.NEON_WORKER_ENV_ALLOWLIST || '').split(',').map((x) => x.trim()).filter(Boolean));
+  const secretName = /(?:PASSWORD|SECRET|PRIVATE|CREDENTIAL|DATABASE_URL|DB_URL|DSN|COOKIE|AUTHORIZATION|AUTH_TOKEN|BEARER|JWT|ACCESS_TOKEN|(?:^|_)KEY$|(?:^|_)TOKEN$)/i;
+  const env = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    const ordinaryRuntimeKey = /^(?:CODEX|NEON)_[A-Z0-9_]+$/.test(key) && !/^NEON_TESTER_ADMIN_/i.test(key);
+    if (!(systemKeys.has(key) || customKeys.has(key) || ordinaryRuntimeKey) || secretName.test(key)) continue;
+    env[key] = value;
+  }
+  if (opts.cacheDir) {
+    env.TMPDIR = process.env.TMPDIR || path.dirname(opts.cacheDir);
+    env.npm_config_cache = path.join(opts.cacheDir, 'npm');
+    env.NPM_CONFIG_USERCONFIG = process.platform === 'win32' ? 'NUL' : '/dev/null';
+    env.YARN_CACHE_FOLDER = path.join(opts.cacheDir, 'yarn');
+    env.PIP_CACHE_DIR = path.join(opts.cacheDir, 'pip');
+    env.PIP_CONFIG_FILE = process.platform === 'win32' ? 'NUL' : '/dev/null';
+    env.CARGO_HOME = path.join(opts.cacheDir, 'cargo');
+    env.GOPATH = path.join(opts.cacheDir, 'go');
+    env.GOCACHE = path.join(opts.cacheDir, 'go-build');
+    env.GRADLE_USER_HOME = path.join(opts.cacheDir, 'gradle');
+    env.COREPACK_HOME = path.join(opts.cacheDir, 'corepack');
+    env.MAVEN_OPTS = `${env.MAVEN_OPTS || ''} -Dmaven.repo.local=${path.join(opts.cacheDir, 'maven')}`.trim();
   }
   if (opts.secretProfile === 'tester') {
-    for (const [key, value] of Object.entries(process.env)) if (/^NEON_TESTER_ADMIN_(?:EMAIL|PASSWORD)$/.test(key) && value) env[key] = value;
+    for (const key of ['NEON_TESTER_ADMIN_EMAIL', 'NEON_TESTER_ADMIN_PASSWORD']) {
+      if (process.env[key]) env[key] = process.env[key];
+    }
   }
   return env;
 }
@@ -194,7 +215,7 @@ export function workerEnvironment(opts) {
 export function redactObject(value) {
   if (typeof value === 'string') return redactSecrets(value);
   if (Array.isArray(value)) return value.map(redactObject);
-  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k,v])=>[k,/(?:password|secret|email|(?:^|_)token$|api_key|(?:^|_)key$)/i.test(k)?'[REDACTED]':redactObject(v)]));
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k,v])=>[k,/(?:password|secret|private|credential|database_url|db_url|dsn|cookie|authorization|auth_token|bearer|jwt|email|token|api_key|(?:^|_)key(?:_|$))/i.test(k)?'[REDACTED]':redactObject(v)]));
   return value;
 }
 

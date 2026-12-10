@@ -120,9 +120,9 @@ export class RunnerEvents extends RunnerProcess {
       job.activeCommand = truncateText(cmdStr, 200);
 
       // Real-time dangerous command watchdog
-      if (gc.strictGuard && !gc.allowDestructive) {
+      if (gc.strictGuard) {
         const hitRule = checkDangerousCommand(cmdStr);
-        if (hitRule) {
+        if (hitRule && (!gc.allowDestructive || C.isNonBypassableCommand(hitRule))) {
           this._triggerGuardKill(job, `Forbidden destructive command rule "${hitRule}"`, cmdStr);
           return;
         }

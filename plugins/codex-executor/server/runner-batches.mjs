@@ -127,6 +127,33 @@ export class RunnerBatches extends RunnerTools {
     if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
       throw new Error(`Working directory does not exist or is not a directory: ${cwd}`);
     }
+    const activeSession = this.stateStore?.read?.();
+    const autonomousSession = ['running','draining'].includes(activeSession?.session_status);
+    const parentJob = params.parent_job_id ? this.jobs.get(String(params.parent_job_id)) : null;
+    if (activeSession?.session_project && ['complete','blocked'].includes(activeSession.session_status)) {
+      throw new Error('The autonomous session is terminal. Start a new bounded session explicitly before launching jobs.');
+    }
+    if (activeSession?.session_status === 'draining' && (!parentJob?.isPipeline || parentJob.status !== 'running')) {
+      throw new Error('The autonomous session is draining and accepts no new standalone jobs.');
+    }
+    if (autonomousSession && activeSession.session_project) {
+      let sessionRoot = path.resolve(activeSession.session_project);
+      try { sessionRoot = fs.realpathSync(sessionRoot); } catch {}
+      if (params.parent_job_id) {
+        let parentRoot = path.resolve(parentJob?.cwd || '');
+        try { parentRoot = fs.realpathSync(parentRoot); } catch {}
+        if (!parentJob?.isPipeline || parentJob.status !== 'running' || parentRoot !== sessionRoot) {
+          throw new Error('Autonomous child jobs require a live parent pipeline scoped to the selected project.');
+        }
+      } else {
+        let taskRoot = path.resolve(cwd);
+        try { taskRoot = fs.realpathSync(taskRoot); } catch {}
+        if (taskRoot !== sessionRoot) throw new Error(`Active autonomous session is scoped to ${sessionRoot}; refusing standalone job for ${taskRoot}.`);
+        if (String(params.sandbox || DEFAULT_SANDBOX) !== 'read-only') {
+          throw new Error('Write-capable autonomous jobs must be children of the active wave pipeline.');
+        }
+      }
+    }
 
     const model = String(params.model || DEFAULT_MODEL).trim();
     const reasoningEffort = this.resolveEffort(params);
@@ -135,6 +162,9 @@ export class RunnerBatches extends RunnerTools {
       throw new Error(
         `Invalid sandbox "${sandbox}". Allowed: ${[...VALID_SANDBOXES].join(', ')}`
       );
+    }
+    if (autonomousSession && sandbox === 'danger-full-access') {
+      throw new Error('danger-full-access is disabled inside an autonomous session.');
     }
 
     const timeoutSec = Math.min(
@@ -146,18 +176,26 @@ export class RunnerBatches extends RunnerTools {
     const outputSchemaPath = params.output_schema_path
       ? path.resolve(params.output_schema_path)
       : this.outputSchemaPath;
-    const leanMode = params.lean_mode !== false;
-    const strictGuard = params.strict_guard !== false;
+    const leanMode = autonomousSession ? true : params.lean_mode !== false;
+    const strictGuard = autonomousSession ? true : params.strict_guard !== false;
     const allowDestructive = Boolean(params.allow_destructive);
     const allowedPaths = Array.isArray(params.allowed_paths)
       ? params.allowed_paths.map((p) => normalizeRelPath(p, cwd)).filter(Boolean)
       : [];
+    if (autonomousSession && allowedPaths.some((p) => ['.', '*', '**'].includes(p))) {
+      throw new Error('Autonomous jobs cannot use a project-wide allowed_paths pattern.');
+    }
     const forbiddenPaths = Array.isArray(params.forbidden_paths)
       ? params.forbidden_paths.map((p) => normalizeRelPath(p, cwd)).filter(Boolean)
       : [];
-    const readonlyPaths = Array.isArray(params.readonly_paths)
-      ? params.readonly_paths.map((p) => normalizeRelPath(p, cwd)).filter(Boolean)
-      : [];
+    const readonlyPaths = [...new Set([
+      '.env', '**/.env', '**/.env.local', '**/.env.development', '**/.env.production',
+      '**/.secrets/**', '**/credentials.json',
+      ...(Array.isArray(params.readonly_paths) ? params.readonly_paths.map((p) => normalizeRelPath(p, cwd)).filter(Boolean) : []),
+    ])];
+    if (sandbox !== 'read-only' && allowedPaths.length === 0) {
+      throw new Error('Write-capable jobs must declare a non-empty allowed_paths whitelist.');
+    }
     const siblingAllowedPaths = Array.isArray(params.sibling_allowed_paths)
       ? params.sibling_allowed_paths.map((p) => normalizeRelPath(p, cwd)).filter(Boolean)
       : [];

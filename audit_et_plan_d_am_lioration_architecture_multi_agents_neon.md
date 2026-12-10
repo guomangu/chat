@@ -1,5 +1,7 @@
 # Audit Technique & Cahier des Charges d'Amélioration — Structure Multi-Agents Autonome (`guomangu/chat` / Neon)
 
+> **Statut : référentiel historique, non normatif.** Les constats, valeurs, noms de modules et TODO ci-dessous décrivent un état antérieur et peuvent être périmés. Ne pas les exécuter comme instructions opérationnelles sans vérifier le code courant. Les contrats actifs sont `README.md`, `prompt_orchestrator.md` et `docs/`; l'état de validation actuel est listé dans `docs/BENCHMARKS_AND_TESTS.md`. Les campagnes de test sont lancées seulement sur demande explicite.
+
 > **Usage de ce document :** Ce document est destiné à être transmis **intégralement** à l'agent de développement autonome chargé de fiabiliser et d'optimiser la structure `Neon / codex-executor`.
 >
 > **Objectif système :** Permettre un développement autonome rapide, fiable et longue durée (multi-heures / multi-jours) avec des modèles **ChatGPT `reasoning_effort=medium`** (orchestrateur, testeur et workers) afin de maximiser l'économie de tokens, la vitesse d'exécution, l'apprentissage continu par projet et la stabilité opérationnelle.
@@ -17,7 +19,7 @@ Avant d'écrire la moindre ligne de code, l'agent chargé d'implémenter cette a
    - Prompts & contrats : `prompt_orchestrator.md` (11,4 Ko), `plugins/codex-executor/rules/AGENTS.md`, `prompts/codex-worker.md`, `prompts/worker-output-schema.json`, `prompts/tester-output-schema.json`, `skills/codex-orchestrator/SKILL.md`
 2. **Principe du Bootstrapping Sûr :** Travailler obligatoirement sur une branche dédiée (ex. `feat/neon-hardening-v2`) afin de ne jamais casser l'orchestrateur actif en cours d'exécution.
 3. **Principe Fondamental « Harness > Prompt » :** Avec des modèles `medium`, **aucune contrainte critique (boucles infinies, horloge 20–30 min, limites de commandes, isolation de fichiers, plafonds de taille documentaire, masquage de secrets) ne doit reposer uniquement sur des consignes dans un prompt**. Toute règle vitale doit être imposée par du **code déterministe** dans le runtime (`server/*.mjs` et `bin/neon-*`).
-4. **Validation mécanique :** Chaque chantier doit être accompagné de tests automatisés dans `plugins/codex-executor/server/test-mcp.mjs` prouvant que le défaut est reproduit puis corrigé.
+4. **Validation mécanique (historique) :** La suite de tests nommée dans ce document est une cible de validation, pas une autorisation permanente d'exécuter des tests. La politique active de validation figure dans `docs/BENCHMARKS_AND_TESTS.md`.
 
 ---
 
