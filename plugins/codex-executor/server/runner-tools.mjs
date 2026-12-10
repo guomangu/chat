@@ -36,6 +36,7 @@ export class RunnerTools extends RunnerRuntime {
     outputSchemaPath,
     leanMode,
     serviceTier,
+    autonomousSession,
   }) {
     const args = invokeMode === 'resume' ? ['exec', 'resume'] : ['exec'];
 
@@ -59,6 +60,7 @@ export class RunnerTools extends RunnerRuntime {
       catch (error) { throw new Error(`Codex permission profile configuration is invalid: ${error.message} Run ./install.sh --sync-config.`); }
     }
     args.push('-c', `default_permissions="${permissionProfile}"`);
+    if (autonomousSession) args.push('-c', 'web_search="disabled"');
 
     if (serviceTier) {
       args.push('-c', `service_tier="${serviceTier}"`);

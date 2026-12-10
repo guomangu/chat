@@ -38,7 +38,8 @@ La suite doit couvrir, avant activation en environnement réel :
 - à l'état `blocked`, le contrôleur arrête les jobs actifs avant le handoff; si l'identité PID ne correspond pas, le job devient `orphaned_unverified` et le reset refuse de reprendre tant que le PID reste vivant;
 - au drainage, seuls les jobs du pipeline déjà lancé et sa voie testeur désignée peuvent finir; les voies worker/follow-up et les pipelines autonomes sont refusés;
 - le schéma d'orchestrateur rejette les rapports sans évidence, blocage, prérequis ou condition de reprise non vides.
-- le testeur ne peut fermer une charte avec `echo` ou un autre faux positif: la commande de preuve doit être celle déclarée pour le critère, avec son code zéro et un extrait réellement observé; la vague finale couvre exactement les critères verrouillés.
+- une commande substituée comme `echo` ne peut pas remplacer la commande déclarée pour un critère; le runtime exige la commande exacte, son code zéro et un extrait réellement observé, et la vague finale couvre exactement les critères verrouillés. Cela ne juge pas la pertinence sémantique de la commande si la charte elle-même choisit un vérificateur inadéquat.
+- les arguments effectifs des sessions autonomes désactivent la recherche Web hébergée pour l'orchestrateur, les workers et le testeur; les MCP/applications non autorisés restent désactivés.
 
 Cette liste décrit les contrôles attendus, pas un résultat d'exécution. Consigner séparément les commandes et sorties réellement obtenues pour chaque campagne de validation.
 

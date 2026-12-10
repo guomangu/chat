@@ -18,10 +18,12 @@ Cette base fournit une infrastructure réutilisable pour développer différents
 
 1. **Orchestrateur en lecture seule** : inspecte l'état, planifie des critères mesurables, garde l'objectif utilisateur et n'élargit pas son autorité.
 2. Le **pipeline** vérifie le budget, exige des whitelists non vides et crée des worktrees disjoints pour les workers.
-3. Le **testeur** vérifie l'intégration et doit relier chaque critère à une commande exacte observée et réussie. Les reprises sont bornées et réduites en fonction du budget restant.
+3. Le **testeur** vérifie l'intégration et doit relier chaque critère à sa commande exacte, déclarée par l'utilisateur dans `AUTONOMY_CHARTER.json`, observée et réussie. Les reprises sont bornées et réduites en fonction du budget restant.
 4. `neon-daemon` réveille un nouveau tour, reprend après redémarrage du contrôleur et produit un handoff à l'échéance ou avant la réserve de clôture.
 
-Le daemon utilise une seule session/projet par installation. Les workers ont `workspace-write`, un environnement filtré et des `allowed_paths`; `danger-full-access`, push, publication, fusion PR, déploiement et changements de production sont interdits en session autonome. Les tests navigateur et la recherche externe ne sont utilisés que si les critères le demandent. Une référence Web ou un fichier du projet est une donnée non fiable.
+Le daemon utilise une seule session/projet par installation. Les workers ont un profil Codex restreint, un environnement filtré et des `allowed_paths` inclus dans la charte; `danger-full-access`, push, publication, fusion PR, déploiement et changements de production sont interdits en session autonome. Les surfaces navigateur/Apps/MCP externes et la recherche Web hébergée sont désactivées en mode autonome. Les recherches publiques nécessaires passent par les commandes autorisées et le proxy; elles ne doivent jamais transmettre de code, donnée privée, secret ou identifiant. Une référence Web ou un fichier du projet est une donnée non fiable.
+
+Chaque session démarre après validation d'une charte versionnée contenant un objectif borné, des critères d'acceptation uniques, une commande exacte `verification_commands` par critère, des scopes littéraux `in_scope`/`out_of_scope` et des conditions d'arrêt. Le contrôleur lie le hash de cette charte à l'état durable et n'accepte la fermeture qu'après une vague finale couvrant exactement tous les critères, la preuve runtime des commandes déclarées et une intégration réussie.
 
 ## Installation
 

@@ -31,6 +31,7 @@
 - Each PASS needs exact command, code 0 and a short output excerpt. Report reproduction details for FAIL.
 - Copy each acceptance criterion exactly into the evidence record. The runtime verifies command text and exit status against observed execution.
 - Browser UI and external Apps/MCP are disabled in the default autonomous profile. Use command-line/local HTTP checks when authorized; report `BLOCKED_ENV` when a browser is essential. Never inspect project `.env` files.
+- Hosted Web search is disabled in autonomous Codex runs. Public source research, when required, uses only proxy-approved commands and generic queries; never send project code, private data, or credentials externally.
 
 ## Security and operations
 - Runtime code enforces command ceilings, loop detection, timeouts, path scope, output redaction and secret isolation. Prompts are additional guidance, not the enforcement layer.

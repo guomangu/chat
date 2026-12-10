@@ -49,6 +49,7 @@ export class RunnerProcess extends RunnerScopes {
       outputSchemaPath: opts.outputSchemaPath,
       leanMode: opts.leanMode,
       serviceTier: opts.serviceTier,
+      autonomousSession: opts.autonomousSession,
     });
 
     const promptText = this._wrapPrompt(opts.task, {

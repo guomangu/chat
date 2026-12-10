@@ -223,9 +223,11 @@ export class RunnerBatches extends RunnerTools {
 
     const isAsync = Boolean(params.async);
     const laneName = String(params.lane || 'default').trim() || 'default';
-    const sessionMode = params.fresh_session
+    const sessionMode = autonomousSession
       ? 'fresh'
-      : String(params.session_mode || 'auto').trim().toLowerCase();
+      : params.fresh_session
+        ? 'fresh'
+        : String(params.session_mode || 'auto').trim().toLowerCase();
     const autoRotateTokens = Math.max(
       32_000,
       Number(params.auto_rotate_tokens) || DEFAULT_AUTO_ROTATE_TOKENS
@@ -312,6 +314,7 @@ export class RunnerBatches extends RunnerTools {
       outputSchemaPath,
       leanMode,
       serviceTier,
+      autonomousSession,
       secretProfile: params.secret_profile || null,
       guardConfig: {
         strictGuard,

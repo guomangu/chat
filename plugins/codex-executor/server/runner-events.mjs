@@ -149,7 +149,7 @@ export class RunnerEvents extends RunnerProcess {
         const exitCode = item.exit_code ?? null;
         const maxOut = exitCode === 0 ? 350 : 1200;
         job.observedCommands.push({
-          command: truncateText(cmdStr, 400),
+          command: truncateText(cmdStr, 600),
           exit_code: exitCode,
           output_preview: truncateText(item.aggregated_output || '', maxOut),
         });
